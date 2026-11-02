@@ -1198,35 +1198,18 @@ fn encode_items(p: oapidoc.OapiParam, items: [JsonValueH]) -> [Str]
         return named
     [prefixed(p, str.join(texts, separator_for(p)))]
 
-// One member of an object under the deepObject style, `name[key]=value`.
-//
-// The lambdas in `encode_pairs` hand the whole pair to these three
-// functions and do not read `pair.1` themselves: a lambda that reads the
-// JSON handle half of its tuple leaks the pair (filed as
-// memory-perceus/a-lambda-that-reads-the-handle-field-of-its-tuple-parameter-leaks-the-pair).
-fn deep_entry(name: Str, pair: (Str, JsonValueH)) -> Str
-    "${name}[${pair.0}]=${value_text(pair.1)}"
-
-// One member of an object under form style with explode, `key=value`.
-fn form_entry(pair: (Str, JsonValueH)) -> Str
-    "${pair.0}=${value_text(pair.1)}"
-
-// One member of an object under matrix style with explode, `;key=value`.
-fn matrix_entry(pair: (Str, JsonValueH)) -> Str
-    ";${pair.0}=${value_text(pair.1)}"
-
 // The raw values an object becomes under one parameter's style.
 fn encode_pairs(p: oapidoc.OapiParam, pairs: [(Str, JsonValueH)]) -> [Str]
     if list.is_empty(pairs)
         return []
     if p.style == OapiStyleDeepObject
-        let deep: [Str] = list.map(pairs, pair => deep_entry(p.name, pair))
+        let deep: [Str] = list.map(pairs, pair => "${p.name}[${pair.0}]=${value_text(pair.1)}")
         return deep
     if p.style == OapiStyleForm and p.explode
-        let named: [Str] = list.map(pairs, pair => form_entry(pair))
+        let named: [Str] = list.map(pairs, pair => "${pair.0}=${value_text(pair.1)}")
         return named
     if p.explode and p.style == OapiStyleMatrix
-        let members: [Str] = list.map(pairs, pair => matrix_entry(pair))
+        let members: [Str] = list.map(pairs, pair => ";${pair.0}=${value_text(pair.1)}")
         return members
     var flat: [Str] = []
     for pair in pairs
