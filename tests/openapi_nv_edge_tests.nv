@@ -1,0 +1,2775 @@
+// openapi_nv_edge_tests.nv — the corners: pointer escaping, ref
+// cycles, status keys.
+//
+// THE CASES THIS SUITE EXISTS FOR.  A component whose NAME contains a
+// slash is reachable by a pointer that escapes it, and a component that
+// names itself is a cycle rather than a hang.  A path template's
+// parameters and an operation's must agree in BOTH directions.  A
+// response is keyed by status, `4XX` and `default` are statuses too,
+// and "what does this return for 404" has an answer even when no
+// operation writes one.  And the version string decides the semantics:
+// 3.0 is refused rather than read with 3.1's rules.
+//
+// The rest of the file is the breadth the two focused suites leave
+// out: every reader complaint, every rendering of a filled-in document,
+// every style in the serialisation table, every validation failure and
+// every change a diff can report.
+//
+// A literal `$` in this file's prose is written `\$`: a bare `$name` is
+// an INTERPOLATION, and `ref` is a function in this file's own scope,
+// so an unescaped `$ref` in a description either fails to typecheck or,
+// worse, interpolates silently — the LLVM leg puts the function's
+// machine code in the string.  Filed as novo's
+// `cross-backend/function-name-in-an-interpolation-hole-is-machine-code-on-llvm`.
+
+use std.test
+use std.list
+use std.str
+use std.json
+use oapidoc
+use oapijson
+use oapiroute
+use oapivalid
+use oapidiff
+use routepat
+use routetree
+use schcompile
+
+// ── Fixtures ─────────────────────────────────────────────────────────
+
+// An object, spelled the way a document spells one.
+fn obj(pairs: [(Str, JsonValueH)]) -> JsonValueH
+    json.object(pairs)
+
+// A string member's value.
+fn sv(s: Str) -> JsonValueH
+    json.string(s)
+
+// An array of JSON values.
+fn arr(xs: [JsonValueH]) -> JsonValueH
+    json.array(xs)
+
+// One schema reference as JSON.
+fn ref(pointer: Str) -> JsonValueH
+    obj([("\$ref", sv(pointer))])
+
+fn object_schema() -> JsonValueH
+    obj([("type", sv("object")),
+         ("required", arr([sv("id")])),
+         ("properties", obj([("id", obj([("type", sv("string"))])),
+                             ("name", obj([("type", sv("string"))]))]))])
+
+fn array_parameter(name: Str, location: Str) -> JsonValueH
+    obj([("name", sv(name)), ("in", sv(location)),
+         ("schema", obj([("type", sv("array")),
+                         ("items", obj([("type", sv("string"))]))]))])
+
+// The style a name in the serialisation table stands for.
+fn style_of(name: Str) -> oapidoc.OapiStyle
+    if name == "simple"
+        return OapiStyleSimple
+    if name == "label"
+        return OapiStyleLabel
+    if name == "matrix"
+        return OapiStyleMatrix
+    if name == "spaceDelimited"
+        return OapiStyleSpaceDelimited
+    if name == "pipeDelimited"
+        return OapiStylePipeDelimited
+    if name == "deepObject"
+        return OapiStyleDeepObject
+    OapiStyleForm
+
+// The parameter the serialisation helpers take.  Built here rather than
+// read back out of a document because the table under test is the
+// serialisation and not the reader, and a reader in front of it would
+// only add ways to be wrong.
+fn param_of(name: Str, style: Str, explode: Bool, type_name: Str) -> oapidoc.OapiParam
+    OapiParam { name: name, location: OapiInQuery, description: "",
+                        required: false, deprecated: false,
+                        style: style_of(style), explode: explode,
+                        schema: OapiSchemaInline(obj([("type", sv(type_name))])) }
+
+// A parameter of a named style and explode flag, with an array schema.
+fn styled_parameter(name: Str, style: Str, explode: Bool) -> oapidoc.OapiParam
+    param_of(name, style, explode, "array")
+
+// A parameter with an object schema, in a named style.
+fn object_parameter(style: Str, explode: Bool) -> oapidoc.OapiParam
+    param_of("color", style, explode, "object")
+
+// A parameter with no schema at all, which constrains nothing.
+fn bare_param(name: Str) -> oapidoc.OapiParam
+    OapiParam { name: name, location: OapiInQuery, description: "",
+                        required: false, deprecated: false,
+                        style: OapiStyleForm, explode: false,
+                        schema: OapiSchemaAbsent }
+
+// A parameter whose schema declares one type.
+fn typed_param(name: Str, type_name: Str) -> oapidoc.OapiParam
+    param_of(name, "form", false, type_name)
+
+// A reusable parameter, in `components.parameters`, referenced by a
+// path item.
+fn page_parameter() -> JsonValueH
+    obj([("name", sv("page")), ("in", sv("query")),
+         ("description", sv("which page")),
+         ("schema", obj([("type", sv("integer"))]))])
+
+// A parameter with no schema at all, which is legal and constrains
+// nothing.
+fn bare_parameter(name: Str, location: Str) -> JsonValueH
+    obj([("name", sv(name)), ("in", sv(location))])
+
+// An operation that answers 200 and nothing else.
+fn simple_operation(operation_id: Str) -> JsonValueH
+    obj([("operationId", sv(operation_id)),
+         ("responses", obj([("200", obj([("description", sv("ok"))]))]))])
+
+// The whole of what a document can carry, so that rendering it and
+// reading it back covers every member and every reader.
+fn server_json() -> JsonValueH
+    let variable = obj([("enum", arr([sv("api"), sv("staging")])),
+                        ("default", sv("api")),
+                        ("description", sv("which"))])
+    let variables = obj([("env", variable)])
+    obj([("url", sv("https://{env}.example.com")),
+         ("description", sv("the live one")),
+         ("variables", variables)])
+
+fn rich_document() -> JsonValueH
+    obj([
+        ("openapi", sv("3.1.1")),
+        ("info", obj([("title", sv("Pet Store")),
+                      ("summary", sv("a pet store")),
+                      ("description", sv("everything about pets")),
+                      ("termsOfService", sv("https://example.com/terms")),
+                      ("contact", obj([("name", sv("Support")),
+                                       ("url", sv("https://example.com/support")),
+                                       ("email", sv("support@example.com"))])),
+                      ("license", obj([("name", sv("Apache-2.0")),
+                                       ("identifier", sv("Apache-2.0")),
+                                       ("url", sv("https://example.com/licence"))])),
+                      ("version", sv("1.2.3"))])),
+        ("servers", arr([server_json()])),
+        ("paths", obj([
+            ("/pets", obj([
+                ("summary", sv("the collection")),
+                ("description", sv("every pet")),
+                ("parameters", arr([array_parameter("limit", "query")])),
+                ("get", obj([("operationId", sv("listPets")),
+                             ("summary", sv("list them")),
+                             ("description", sv("all of them")),
+                             ("tags", arr([sv("pets")])),
+                             ("parameters", arr([bare_parameter("X-Trace", "header")])),
+                             ("security", arr([])),
+                             ("deprecated", json.bool(true)),
+                             ("responses", obj([
+                                 ("200", obj([("description", sv("the pets")),
+                                              ("headers", obj([("X-Rate-Limit",
+                                                                obj([("description", sv("per hour")),
+                                                                     ("required", json.bool(true)),
+                                                                     ("deprecated", json.bool(true)),
+                                                                     ("schema", obj([("type", sv("integer"))]))]))])),
+                                              ("content", obj([("application/json",
+                                                                obj([("schema", ref("#/components/schemas/Pet")),
+                                                                     ("example", obj([("id", sv("p1"))]))]))]))])),
+                                 ("4XX", obj([("description", sv("a bad request"))])),
+                                 ("default", obj([("description", sv("anything else"))]))]))])),
+                ("post", obj([("operationId", sv("addPet")),
+                              ("requestBody", obj([("description", sv("the pet")),
+                                                   ("required", json.bool(true)),
+                                                   ("content", obj([("application/json",
+                                                                     obj([("schema", ref("#/components/schemas/Pet"))]))]))])),
+                              ("responses", obj([("201", obj([("description", sv("made"))]))]))]))])),
+            ("/pets/{id}", obj([
+                ("get", obj([("operationId", sv("getPet")),
+                             ("parameters", arr([
+                                 obj([("name", sv("id")), ("in", sv("path")),
+                                      ("required", json.bool(true)),
+                                      ("schema", obj([("type", sv("string"))]))]),
+                                 obj([("name", sv("session")), ("in", sv("cookie")),
+                                      ("schema", obj([("type", sv("string"))]))])])),
+                             ("responses", obj([("200", obj([("description", sv("one pet"))]))]))]))])),
+            ("/refs", obj([
+                ("get", obj([("operationId", sv("throughRefs")),
+                             ("parameters", arr([ref("#/components/parameters/Page")])),
+                             ("requestBody", ref("#/components/requestBodies/PetBody")),
+                             ("responses", obj([("200", ref("#/components/responses/Alias")),
+                                                ("404", obj([("description", sv("gone"))]))]))]))]))])),
+        ("webhooks", obj([("newPet", obj([("post", simple_operation("onNewPet"))]))])),
+        ("components", obj([
+            ("schemas", obj([("Pet", object_schema()),
+                             ("Pet/Store", object_schema()),
+                             ("Pet~Name", object_schema()),
+                             ("PetNode", obj([("type", sv("object")),
+                                              ("properties",
+                                               obj([("child", ref("#/components/schemas/PetNode"))]))]))])),
+            ("responses", obj([("NotFound", obj([("description", sv("not found")),
+                                                 ("content", obj([("text/plain",
+                                                                   obj([("schema", obj([("type", sv("string"))]))]))]))])),
+                               ("Alias", ref("#/components/responses/NotFound"))])),
+            ("parameters", obj([("Page", page_parameter())])),
+            ("requestBodies", obj([("PetBody", obj([("description", sv("a pet")),
+                                                    ("required", json.bool(true)),
+                                                    ("content", obj([("application/json",
+                                                                      obj([("schema", ref("#/components/schemas/Pet"))]))]))]))])),
+            ("headers", obj([("X-Rate-Limit", obj([("description", sv("per hour")),
+                                                   ("schema", obj([("type", sv("integer"))]))]))])),
+            ("securitySchemes", obj([
+                ("apiKey", obj([("type", sv("apiKey")), ("name", sv("X-Key")),
+                                ("in", sv("header")), ("description", sv("a key"))])),
+                ("basic", obj([("type", sv("http")), ("scheme", sv("basic"))])),
+                ("bearer", obj([("type", sv("http")), ("scheme", sv("bearer")),
+                                ("bearerFormat", sv("JWT"))])),
+                ("oauth", obj([("type", sv("oauth2")), ("description", sv("oauth")),
+                               ("flows", obj([("implicit",
+                                               obj([("authorizationUrl", sv("https://example.com/auth")),
+                                                    ("scopes", obj([]))]))]))])),
+                ("oidc", obj([("type", sv("openIdConnect")),
+                              ("openIdConnectUrl", sv("https://example.com/.well-known"))])),
+                ("mtls", obj([("type", sv("mutualTLS")), ("description", sv("a certificate"))]))]))])),
+        ("security", arr([obj([("bearer", arr([]))]),
+                          obj([("apiKey", arr([sv("read"), sv("write")]))])])),
+        ("tags", arr([obj([("name", sv("pets")), ("description", sv("all about pets"))]),
+                      obj([("name", sv("bare"))])])),
+        ("x-gateway", sv("edge")),
+        ("x-nested", obj([("a", json.int(1))]))])
+
+// The rich document as a typed value, or a document that failed to
+// parse — which the first test refuses to accept.
+fn rich() -> oapidoc.OapiDoc
+    match oapijson.from_json(rich_document())
+        Ok(doc) => doc
+        Err(_)  => oapidoc.document("", "")
+
+// A minimal but valid document, as JSON.
+fn minimal_json() -> JsonValueH
+    obj([("openapi", sv("3.1.0")),
+         ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+         ("paths", obj([]))])
+
+// What `from_json` says about a value, as one line.
+fn complaint(value: JsonValueH) -> Str
+    match oapijson.from_json(value)
+        Ok(_)  => ""
+        Err(e) => e.message()
+
+// Whether that line names something.
+fn complains(value: JsonValueH, fragment: Str) -> Bool
+    str.index(complaint(value), fragment) != None
+
+// ── Reader fixtures ──────────────────────────────────────────────────
+//
+// One valid document per shape the readers take, each with a member the
+// caller supplies: the complaint table is one entry per member that can
+// be of the wrong kind, and building each from a valid document is what
+// keeps one fault from hiding another.
+
+// `base` with `member` SET to `value`: a member is replaced rather than
+// shadowed, because `json.object` answers the FIRST of two members with
+// one name and appending one would leave the original winning.
+fn set_member(base: [(Str, JsonValueH)], member: Str, value: JsonValueH) -> [(Str, JsonValueH)]
+    var out: [(Str, JsonValueH)] = []
+    for pair in base
+        if pair.0 != member
+            out = list.push(out, pair)
+    list.push(out, (member, value))
+
+// A valid `info`, with one member added or replaced.
+fn info_plus(member: Str, value: JsonValueH) -> JsonValueH
+    obj(set_member([("title", sv("T")), ("version", sv("1"))], member, value))
+
+// A document built around the `info` the caller gives.
+fn doc_with_info(info: JsonValueH) -> JsonValueH
+    obj([("openapi", sv("3.1.0")), ("info", info), ("paths", obj([]))])
+
+// A response with nothing but its description, which is all 3.1 requires.
+fn ok_json() -> JsonValueH
+    obj([("description", sv("ok"))])
+
+// A document whose `/x` holds one `get` operation.
+fn doc_with_operation(op: JsonValueH) -> JsonValueH
+    obj([("openapi", sv("3.1.0")),
+         ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+         ("paths", obj([("/x", obj([("get", op)]))]))])
+
+// An operation answering 200, with one member set.
+fn op_plus(member: Str, value: JsonValueH) -> JsonValueH
+    obj(set_member([("operationId", sv("x")), ("responses", obj([("200", ok_json())]))],
+                   member, value))
+
+// The same, with the member set on the 200 response instead.
+fn response_plus(member: Str, value: JsonValueH) -> JsonValueH
+    let response = obj(set_member([("description", sv("ok"))], member, value))
+    doc_with_operation(obj([("operationId", sv("x")),
+                            ("responses", obj([("200", response)]))]))
+
+// The same, with the member set on a query parameter.
+fn param_plus(member: Str, value: JsonValueH) -> JsonValueH
+    let param = obj(set_member([("name", sv("p")), ("in", sv("query"))], member, value))
+    doc_with_operation(obj([("operationId", sv("x")),
+                            ("parameters", arr([param])),
+                            ("responses", obj([("200", ok_json())]))]))
+
+// A document with the `components` the caller gives.
+fn doc_with_components(comps: JsonValueH) -> JsonValueH
+    obj([("openapi", sv("3.1.0")),
+         ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+         ("paths", obj([])),
+         ("components", comps)])
+
+// A document with the `servers` the caller gives.
+fn doc_with_servers(servers: JsonValueH) -> JsonValueH
+    obj([("openapi", sv("3.1.0")),
+         ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+         ("servers", servers),
+         ("paths", obj([]))])
+
+// ── The document ─────────────────────────────────────────────────────
+
+@test
+fn test_a_filled_in_document_reads_and_renders_back() [io]
+    // `from_json(to_json(doc))` is `doc`, including the `x-` members,
+    // and every member of every object is written or omitted by one
+    // rule.  A document with one member of each kind in it is how that
+    // rule is checked rather than assumed.
+    let doc = rich()
+
+    test.case("the API's own fields")
+    test.assert(doc.info.title == "Pet Store")
+    test.assert(doc.info.summary == "a pet store")
+    test.assert(doc.info.terms_of_service == "https://example.com/terms")
+    test.assert(doc.info.contact.email == "support@example.com")
+    test.assert(doc.info.license.identifier == "Apache-2.0")
+    test.assert(doc.openapi == "3.1.1")
+
+    test.case("servers, with their variables")
+    test.assert(list.len(doc.servers) == 1)
+    test.assert(doc.servers[0].variables[0].name == "env")
+    test.assert(list.len(doc.servers[0].variables[0].enum_values) == 2)
+    test.assert(doc.servers[0].variables[0].default_value == "api")
+
+    test.case("paths, and the operations keyed by method")
+    test.assert(list.len(doc.paths) == 3)
+    test.assert(list.len(doc.paths[0].operations) == 2)
+    test.assert(doc.paths[0].summary == "the collection")
+    test.assert(doc.paths[0].operations[0].summary == "list them")
+    test.assert(doc.paths[0].operations[0].deprecated)
+    test.assert(doc.paths[0].operations[0].has_own_security)
+
+    test.case("a path parameter is required by its location alone")
+    test.assert(doc.paths[1].operations[0].parameters[0].required)
+    test.assert(doc.paths[1].operations[0].parameters[1].location == OapiInCookie)
+
+    test.case("a reference in a parameter, a body and a response position is FOLLOWED, and a chain of two ends at the value")
+    test.assert(doc.paths[2].operations[0].parameters[0].name == "page")
+    match doc.paths[2].operations[0].request_body
+        Some(body) => test.assert(body.required)
+        None       => test.assert(false)
+    test.assert(doc.paths[2].operations[0].responses[0].description == "not found")
+    test.assert(list.len(doc.paths[2].operations[0].responses[0].content) == 1)
+
+    test.case("statuses are what the document keys them by, `4XX` and `default` among them")
+    test.assert(doc.paths[0].operations[0].responses[1].status == "4XX")
+    test.assert(doc.paths[0].operations[0].responses[2].status == "default")
+
+    test.case("a response header is a parameter without a name or a location")
+    test.assert(doc.paths[0].operations[0].responses[0].headers[0].deprecated)
+    test.assert(doc.paths[0].operations[0].responses[0].headers[0].name == "X-Rate-Limit")
+
+    test.case("webhooks, which 3.1 added and 3.0 had not")
+    test.assert(list.len(doc.webhooks) == 1)
+    test.assert(doc.webhooks[0].path_template == "newPet")
+
+    test.case("every components section")
+    test.assert(list.len(doc.components.schemas) == 4)
+    test.assert(list.len(doc.components.responses) == 2)
+    test.assert(list.len(doc.components.parameters) == 1)
+    test.assert(list.len(doc.components.request_bodies) == 1)
+    test.assert(list.len(doc.components.headers) == 1)
+    test.assert(list.len(doc.components.security_schemes) == 6)
+
+    test.case("every security scheme kind")
+    match doc.components.security_schemes[0].1
+        OapiSecApiKey(name, where, _) => test.assert(name == "X-Key" and where == OapiInHeader)
+        _                             => test.assert(false)
+    match doc.components.security_schemes[2].1
+        OapiSecHttp(scheme, format, _) =>
+            test.assert(scheme == "bearer")
+            test.assert(format == "JWT")
+        _                              => test.assert(false)
+    match doc.components.security_schemes[3].1
+        OapiSecOAuth2(flows, _) =>
+            test.assert(json.get(flows, "implicit") != None)
+        _                       => test.assert(false)
+    match doc.components.security_schemes[4].1
+        OapiSecOpenIdConnect(url, _) => test.assert(url != "")
+        _                            => test.assert(false)
+    match doc.components.security_schemes[5].1
+        OapiSecMutualTls(_) => test.assert(true)
+        _                   => test.assert(false)
+
+    test.case("document security, and tags")
+    test.assert(list.len(doc.security) == 2)
+    test.assert(list.len(doc.security[1].schemes[0].1) == 2)
+    test.assert(list.len(doc.tags) == 2)
+
+    test.case("the `x-` members survive, in the order they arrived")
+    test.assert(list.len(doc.extensions) == 2)
+    test.assert(doc.extensions[0].0 == "x-gateway")
+
+    test.case("rendering the document and reading it back is the same document")
+    let rendered = oapijson.to_json(doc)
+    match oapijson.from_json(rendered)
+        Ok(back) => test.assert(json.equals(oapijson.to_json(back), rendered))
+        Err(_)   => test.assert(false)
+
+    test.case("and the two text renderings agree with the value one")
+    match oapijson.from_json_text(oapijson.to_json_text(doc))
+        Ok(back) => test.assert(back.info.version == "1.2.3")
+        Err(_)   => test.assert(false)
+    test.assert(str.len(oapijson.to_json_pretty(doc)) > str.len(oapijson.to_json_text(doc)))
+
+    test.case("the document checks out, which is a different question from whether it parsed")
+    test.assert(list.len(oapidoc.check(doc)) == 0)
+
+@test
+fn test_a_pointer_names_a_component_whose_name_has_a_slash_or_a_tilde() [io]
+    // A pointer resolved by splitting on `/` without unescaping names
+    // NEITHER of these, and both are legal component names.  `~1` is a
+    // slash and `~0` is a tilde, unescaped in that order.
+    let doc = rich()
+
+    test.case("a name with a slash needs `~1`")
+    match oapidoc.resolve_local(doc, "#/components/schemas/Pet~1Store")
+        Some(_) => test.assert(true)
+        None    => test.assert(false)
+
+    test.case("a name with a tilde needs `~0`")
+    match oapidoc.resolve_local(doc, "#/components/schemas/Pet~0Name")
+        Some(_) => test.assert(true)
+        None    => test.assert(false)
+
+    test.case("a pointer that is not one — a first token with no `/` in front of it — names nothing either")
+    match oapidoc.resolve_local(doc, "#Pet")
+        Some(_) => test.assert(false)
+        None    => test.assert(true)
+
+    test.case("and the unescaped spelling names nothing, which is what makes the escaping load-bearing")
+    match oapidoc.resolve_local(doc, "#/components/schemas/Pet/Store")
+        Some(_) => test.assert(false)
+        None    => test.assert(true)
+
+    test.case("a reference to a name with a slash resolves through the same rule")
+    let held = oapidoc.with_component_schema(oapidoc.document("T", "1"),
+                                             "Pet/Store",
+                                             obj([("type", sv("object"))]))
+    let op = oapidoc.operation(OapiGet, "get", oapidoc.response("200", "ok"))
+    let spelled = oapidoc.with_path(held, oapidoc.path_item("/x", op))
+    match oapidoc.resolve_local(spelled, "#/components/schemas/Pet~1Store")
+        Some(_) => test.assert(true)
+        None    => test.assert(false)
+    test.assert(list.len(oapidoc.dangling_refs(spelled)) == 0)
+
+@test
+fn test_a_reference_that_returns_to_itself_is_a_cycle_and_not_a_hang() [io]
+    // Two components that reference each other have no end, and a
+    // resolver that followed them would not terminate.  A cycle through
+    // a SCHEMA is legal — a tree whose children are trees is the
+    // ordinary case — and a cycle through a parameter or a response is
+    // not.
+    var doc = oapidoc.document("T", "1")
+    // Building the replacement components into a local FIRST is load
+    // bearing: a struct literal assigned to `doc` that reads a
+    // two-level path through `doc` (`doc.components.schemas`) segfaults
+    // the LLVM backend, interpreter fine.
+    let comps = OapiComponents {
+        schemas: doc.components.schemas,
+        responses: [("A", oapidoc.response("200", "a")),
+                    ("B", oapidoc.response("200", "b"))],
+        parameters: [("P", oapidoc.parameter("p", OapiInQuery, OapiSchemaAbsent))],
+        request_bodies: doc.components.request_bodies,
+        headers: doc.components.headers,
+        security_schemes: doc.components.security_schemes }
+    doc = OapiDoc { openapi: doc.openapi, info: doc.info, servers: doc.servers,
+                    paths: doc.paths, webhooks: doc.webhooks,
+                    components: comps,
+                    security: doc.security, tags: doc.tags, extensions: doc.extensions }
+
+    test.case("a document whose components do not point at each other has no cycles")
+    test.assert(list.len(oapidoc.check(doc)) == 0)
+
+    test.case("a response pointing at a response that points back is a cycle")
+    let looping = obj([("openapi", sv("3.1.0")),
+                       ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+                       ("paths", obj([("/x",
+                                       obj([("get",
+                                             obj([("operationId", sv("x")),
+                                                  ("responses",
+                                                   obj([("200",
+                                                         ref("#/components/responses/A"))]))]))]))])),
+                       ("components", obj([("responses",
+                                            obj([("A", ref("#/components/responses/B")),
+                                                 ("B", ref("#/components/responses/A"))]))]))])
+    let read = oapijson.from_json_lenient(looping)
+    match read
+        Some((d, errs)) =>
+            test.assert(list.len(errs) > 0)
+            var cycled = false
+            for e in errs
+                match e
+                    OapiRefCycle(_) =>
+                        cycled = true
+                    _               => ()
+            test.case("and the cycle is reported by name rather than followed")
+            test.assert(cycled)
+            test.case("the document still reads, because a cycle in a document is a fault and not a parse failure")
+            test.assert(d.info.title == "T")
+        None            => test.assert(false)
+
+    test.case("a schema cycle is NOT a fault: a node whose child is a node is the ordinary case")
+    let recursive = obj([("openapi", sv("3.1.0")),
+                         ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+                         ("paths", obj([])),
+                         ("components", obj([("schemas",
+                                              obj([("Node", obj([("type", sv("object")),
+                                                                 ("properties",
+                                                                  obj([("child", ref("#/components/schemas/Node"))]))]))]))]))])
+    match oapijson.from_json(recursive)
+        Ok(d)  => test.assert(list.len(oapidoc.check(d)) == 0)
+        Err(_) => test.assert(false)
+
+    test.case("a reference to nothing is dangling rather than empty")
+    let dangling = obj([("openapi", sv("3.1.0")),
+                        ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+                        ("paths", obj([("/x", obj([("get", obj([("operationId", sv("x")),
+                                                                 ("responses",
+                                                                  obj([("200", ref("#/components/responses/Nope"))]))]))]))]))])
+    match oapijson.from_json(dangling)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                OapiDanglingRef(pointer) => test.assert(pointer == "#/components/responses/Nope")
+                _                        => test.assert(false)
+
+    test.case("and a reference to another DOCUMENT is named, never fetched")
+    let external = obj([("openapi", sv("3.1.0")),
+                        ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+                        ("paths", obj([("/x", obj([("get", obj([("operationId", sv("x")),
+                                                                 ("responses",
+                                                                  obj([("200", ref("https://example.com/pet.json#/Pet"))]))]))]))]))])
+    match oapijson.from_json(external)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                OapiUnresolvedRef(uri) => test.assert(uri == "https://example.com/pet.json#/Pet")
+                _                      => test.assert(false)
+
+@test
+fn test_a_path_templates_parameters_and_an_operations_must_agree_both_ways() [io]
+    // `{id}` with no `id` parameter is a template nothing fills in, and
+    // an `in: path` parameter the template does not name is a parameter
+    // nothing ever sends.  Both are refused, which is the pair of
+    // directions a validator that checked one of them would miss.
+    var doc = oapidoc.document("T", "1")
+    let op = oapidoc.operation(OapiGet, "getPet", oapidoc.response("200", "the pet"))
+
+    test.case("a template naming a parameter nobody declares is a mismatch")
+    let unbound = oapidoc.with_path(doc, oapidoc.path_item("/pets/{id}", op))
+    var found_unbound = false
+    for e in oapidoc.check(unbound)
+        match e
+            OapiPathParamMismatch(template, name) =>
+                found_unbound = true
+                test.assert(template == "/pets/{id}")
+                test.assert(name == "id")
+            _                                     => test.assert(true)
+    test.assert(found_unbound)
+
+    test.case("and a path parameter the template does not name is the other direction")
+    let declared = oapidoc.parameter("id", OapiInPath, OapiSchemaAbsent)
+    var declared_op = oapidoc.operation(OapiGet, "getPet", oapidoc.response("200", "the pet"))
+    declared_op = OapiOperation { method: declared_op.method,
+                                  operation_id: declared_op.operation_id,
+                                  summary: declared_op.summary,
+                                  description: declared_op.description,
+                                  tags: declared_op.tags,
+                                  parameters: [declared],
+                                  request_body: declared_op.request_body,
+                                  responses: declared_op.responses,
+                                  security: declared_op.security,
+                                  has_own_security: declared_op.has_own_security,
+                                  deprecated: declared_op.deprecated }
+    let extra = oapidoc.with_path(doc, oapidoc.path_item("/pets", declared_op))
+    var found_extra = false
+    for e in oapidoc.check(extra)
+        match e
+            OapiPathParamMismatch(template, name) =>
+                found_extra = true
+                test.assert(template == "/pets")
+                test.assert(name == "id")
+            _                                     => test.assert(true)
+    test.assert(found_extra)
+
+    test.case("and the two agreeing is no complaint at all")
+    var matching_op = oapidoc.operation(OapiGet, "getPet", oapidoc.response("200", "the pet"))
+    matching_op = OapiOperation { method: matching_op.method,
+                                  operation_id: matching_op.operation_id,
+                                  summary: matching_op.summary,
+                                  description: matching_op.description,
+                                  tags: matching_op.tags,
+                                  parameters: [oapidoc.parameter("id", OapiInPath,
+                                                                 OapiSchemaAbsent)],
+                                  request_body: matching_op.request_body,
+                                  responses: matching_op.responses,
+                                  security: matching_op.security,
+                                  has_own_security: matching_op.has_own_security,
+                                  deprecated: matching_op.deprecated }
+    let agreed = oapidoc.with_path(doc, oapidoc.path_item("/pets/{id}", matching_op))
+    test.assert(list.len(oapidoc.check(agreed)) == 0)
+
+    test.case("a template that is not one is refused by name and by byte")
+    for bad in ["pets", "/pets/{id", "/pets/id}", "/pets/{}"]
+        let item = oapidoc.with_path(doc, oapidoc.path_item(bad, op))
+        var named = false
+        for e in oapidoc.check(item)
+            match e
+                OapiBadPathTemplate(_, at) =>
+                    named = true
+                    test.assert(at >= 0)
+                _                          => test.assert(true)
+        test.assert(named)
+
+    test.case("a WEBHOOK key is not a path, so `newPet` and a runtime expression are both left alone")
+    // 3.1 lets a webhook key be a name or `{$request.body#/callbackUrl}`
+    // — neither has a leading slash, and reading either as a path
+    // template invents a fault the document does not have.  The
+    // operations in it are still operations, so a repeated
+    // `operationId` there is still caught.
+    let hook = oapidoc.with_webhook(doc, oapidoc.path_item("newPet", op))
+    test.assert(list.len(oapidoc.check(hook)) == 0)
+    let expression = oapidoc.with_webhook(doc,
+                                          oapidoc.path_item("{\$request.body#/callbackUrl}", op))
+    test.assert(list.len(oapidoc.check(expression)) == 0)
+
+    test.case("and an `operationId` repeated between a path and a webhook is still a duplicate")
+    let same_id = oapidoc.with_webhook(oapidoc.with_path(doc, oapidoc.path_item("/pets", op)),
+                                       oapidoc.path_item("newPet", op))
+    var duplicated = false
+    for e in oapidoc.check(same_id)
+        match e
+            OapiDuplicateOperationId(name) =>
+                duplicated = true
+                test.assert(name == "getPet")
+            _                              => test.assert(true)
+    test.assert(duplicated)
+
+// ── The readers ──────────────────────────────────────────────────────
+
+@test
+fn test_a_reader_refuses_a_member_of_the_wrong_kind_and_says_where() [io]
+    // Strictness is per MEMBER and the complaint carries the PLACE: an
+    // absent member that decides something is refused, a member of the
+    // wrong kind is refused, and the line names the pointer into the
+    // document it came from.  The pointer is spelled with `~1` for the
+    // slash in a path template, which is where that escaping is checked
+    // a second time.
+    test.case("a document that is not an object at all")
+    test.assert(complains(json.array([]), "array where a object belongs, at "))
+
+    test.case("`info`, and the two members 3.1 requires")
+    // A document with no `info` at all is refused by the `title` the
+    // empty object does not have, so the complaint still names `/info`,
+    // which is where the missing thing would have been.
+    test.assert(complains(obj([("openapi", sv("3.1.0")), ("paths", obj([]))]),
+                          "missing title at /info"))
+    test.assert(complains(doc_with_info(json.string("no")), "/info"))
+    test.assert(complains(doc_with_info(obj([("version", sv("1"))])), "missing title at /info"))
+    test.assert(complains(doc_with_info(info_plus("title", json.int(1))), "/info/title"))
+    test.assert(complains(doc_with_info(obj([("title", sv("T"))])), "missing version at /info"))
+    test.assert(complains(doc_with_info(info_plus("version", json.int(1))), "/info/version"))
+
+    test.case("and the two prose objects inside it must be objects")
+    test.assert(complains(doc_with_info(info_plus("contact", json.int(1))), "/info/contact"))
+    test.assert(complains(doc_with_info(info_plus("license", json.int(1))), "/info/license"))
+
+    test.case("servers, and a server's own two members")
+    test.assert(complains(doc_with_servers(json.int(1)), "/servers"))
+    test.assert(complains(doc_with_servers(arr([obj([("description", sv("d"))])])),
+                          "missing url at /servers/0"))
+    match oapijson.from_json(doc_with_servers(arr([obj([("url", sv("u"))])])))
+        Ok(d)  => test.assert(list.len(d.servers) == 1)
+        Err(_) => test.assert(false)
+    test.assert(complains(doc_with_servers(arr([obj([("url", sv("u")), ("variables", json.int(1))])])),
+                          "/servers/0/variables"))
+
+    test.case("a server variable's enum is a list of strings, both halves of that")
+    test.assert(complains(doc_with_servers(arr([obj([("url", sv("u")),
+                                                     ("variables",
+                                                      obj([("env", obj([("enum", json.int(1))]))]))])])),
+                          "/servers/0/variables/env/enum"))
+    test.assert(complains(doc_with_servers(arr([obj([("url", sv("u")),
+                                                     ("variables",
+                                                      obj([("env",
+                                                            obj([("enum", arr([json.int(1)]))]))]))])])),
+                          "/servers/0/variables/env/enum/0"))
+
+    test.case("a path item must be an object, and is named by its escaped template")
+    test.assert(complains(obj([("openapi", sv("3.1.0")),
+                               ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+                               ("paths", obj([("/x", json.int(3))]))]),
+                          "/paths/~1x"))
+    test.assert(complains(obj([("openapi", sv("3.1.0")),
+                               ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+                               ("paths", arr([]))]),
+                          "/paths"))
+
+    test.case("an operation without `responses`, which is the one member 3.1 makes mandatory")
+    test.assert(complains(doc_with_operation(obj([("operationId", sv("x"))])),
+                          "missing responses at /paths/~1x/get"))
+    test.assert(complains(doc_with_operation(op_plus("responses", arr([]))), "/responses"))
+    test.assert(complains(doc_with_operation(op_plus("responses", obj([]))),
+                          "missing responses at /paths/~1x/get"))
+
+    test.case("a response is an object, and its description is a string")
+    test.assert(complains(doc_with_operation(op_plus("responses", obj([("200", sv("ok"))]))),
+                          "/paths/~1x/get/responses/200"))
+    test.assert(complains(response_plus("description", json.int(1)),
+                          "/paths/~1x/get/responses/200/description"))
+
+    test.case("headers and content inside a response must be an object")
+    test.assert(complains(response_plus("headers", arr([])),
+                          "/paths/~1x/get/responses/200/headers"))
+    test.assert(complains(response_plus("content", json.int(1)),
+                          "/paths/~1x/get/responses/200/content"))
+
+    test.case("a header is an object, and a media type is one too, with an escaped name")
+    test.assert(complains(response_plus("headers", obj([("X", json.int(1))])),
+                          "/paths/~1x/get/responses/200/headers/X"))
+    test.assert(complains(response_plus("content", obj([("application/json", json.int(1))])),
+                          "/paths/~1x/get/responses/200/content/application~1json"))
+
+    // The `\$` is deliberate and load-bearing; see the header.
+    test.case("a schema in a media type is an object, since it is either `\$ref` or a schema")
+    test.assert(complains(response_plus("content",
+                                        obj([("application/json", obj([("schema", json.int(1))]))])),
+                          "/content/application~1json/schema"))
+
+    test.case("a header's own two booleans")
+    test.assert(complains(response_plus("headers",
+                                        obj([("X", obj([("required", sv("yes"))]))])),
+                          "/headers/X/required"))
+    test.assert(complains(response_plus("headers",
+                                        obj([("X", obj([("deprecated", json.int(1))]))])),
+                          "/headers/X/deprecated"))
+
+    test.case("`parameters` is a list of objects, each with a name and a location")
+    test.assert(complains(doc_with_operation(op_plus("parameters", obj([]))), "/parameters"))
+    test.assert(complains(doc_with_operation(op_plus("parameters", arr([sv("p")]))),
+                          "/paths/~1x/get/parameters/0"))
+    test.assert(complains(doc_with_operation(op_plus("parameters", arr([obj([("in", sv("query"))])]))),
+                          "missing name at /paths/~1x/get/parameters/0"))
+    test.assert(complains(doc_with_operation(op_plus("parameters", arr([obj([("name", sv("p"))])]))),
+                          "missing in at /paths/~1x/get/parameters/0"))
+
+    test.case("a location outside the four is refused")
+    test.assert(complains(param_plus("in", sv("body")),
+                          "a path, query, header or cookie belongs"))
+
+    test.case("and a style outside the seven, or not a string at all, reads as the location's default")
+    // A `style` is a string nothing in this package computes with, so a
+    // document with a wrong one is read rather than refused — and what
+    // it is read AS is the check worth making, not that it was read.
+    match oapijson.from_json(param_plus("style", sv("strange")))
+        Ok(d)  =>
+            match list.first(d.paths[0].operations[0].parameters)
+                Some(p) => test.assert(p.style == OapiStyleForm)
+                None    => test.assert(false)
+        Err(_) => test.assert(false)
+    match oapijson.from_json(param_plus("style", json.int(5)))
+        Ok(d)  =>
+            match list.first(d.paths[0].operations[0].parameters)
+                Some(p) => test.assert(p.style == OapiStyleForm)
+                None    => test.assert(false)
+        Err(_) => test.assert(false)
+
+    test.case("and a parameter's three booleans and its schema")
+    test.assert(complains(param_plus("required", sv("yes")), "/parameters/0/required"))
+    test.assert(complains(param_plus("deprecated", json.int(1)), "/parameters/0/deprecated"))
+    test.assert(complains(param_plus("explode", sv("yes")), "/parameters/0/explode"))
+    test.assert(complains(param_plus("schema", json.int(1)), "/parameters/0/schema"))
+
+    test.case("an operation's tags, its deprecated flag, and its operationId")
+    test.assert(complains(doc_with_operation(op_plus("tags", json.int(1))),
+                          "/paths/~1x/get/tags"))
+    test.assert(complains(doc_with_operation(op_plus("deprecated", json.int(1))),
+                          "/paths/~1x/get/deprecated"))
+    test.assert(complains(doc_with_operation(op_plus("operationId", json.int(1))),
+                          "/paths/~1x/get/operationId"))
+
+    test.case("a request body is an object with a boolean and a content object in it")
+    test.assert(complains(doc_with_operation(op_plus("requestBody", json.int(1))),
+                          "/paths/~1x/get/requestBody"))
+    test.assert(complains(doc_with_operation(op_plus("requestBody",
+                                                     obj([("required", sv("yes"))]))),
+                          "/requestBody/required"))
+    test.assert(complains(doc_with_operation(op_plus("requestBody",
+                                                     obj([("content", json.int(1))]))),
+                          "/requestBody/content"))
+
+    test.case("security is a list of objects, each of whose values is a list of strings")
+    test.assert(complains(doc_with_operation(op_plus("security", json.int(1))),
+                          "/paths/~1x/get/security"))
+    test.assert(complains(doc_with_operation(op_plus("security", arr([sv("k")]))),
+                          "/paths/~1x/get/security/0"))
+    test.assert(complains(doc_with_operation(op_plus("security",
+                                                     arr([obj([("apiKey", arr([json.int(1)]))])]))),
+                          "/security/0/apiKey"))
+
+    test.case("the document's own security and tags are read by the same readers")
+    test.assert(complains(obj([("openapi", sv("3.1.0")),
+                               ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+                               ("paths", obj([])),
+                               ("security", json.int(1))]),
+                          "/security"))
+    test.assert(complains(obj([("openapi", sv("3.1.0")),
+                               ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+                               ("paths", obj([])),
+                               ("tags", json.int(1))]),
+                          "/tags"))
+
+    test.case("webhooks go through the same path-item reader as paths")
+    test.assert(complains(obj([("openapi", sv("3.1.0")),
+                               ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+                               ("paths", obj([])),
+                               ("webhooks", json.int(1))]),
+                          "/webhooks"))
+
+    test.case("one member per components section, each of which must be an object")
+    for section in ["schemas", "responses", "parameters", "requestBodies", "headers",
+                    "securitySchemes"]
+        test.assert(complains(doc_with_components(obj([(section, json.int(1))])), "/components"))
+
+    test.case("and a fault inside a named one is reported from where it is")
+    test.assert(complains(doc_with_components(obj([("responses", obj([("A", json.int(1))]))])),
+                          "/components/responses/A"))
+    test.assert(complains(doc_with_components(obj([("parameters", obj([("P", sv("no"))]))])),
+                          "/components/parameters/P"))
+    test.assert(complains(doc_with_components(obj([("requestBodies", obj([("B", json.int(1))]))])),
+                          "/components/requestBodies/B"))
+    test.assert(complains(doc_with_components(obj([("headers", obj([("H", json.int(1))]))])),
+                          "/components/headers/H"))
+    test.assert(complains(doc_with_components(obj([("securitySchemes", obj([("S", json.int(1))]))])),
+                          "/components/securitySchemes/S"))
+
+    test.case("a security scheme's type decides what else it must carry")
+    test.assert(complains(doc_with_components(obj([("securitySchemes",
+                                                     obj([("S", obj([]))]))])),
+                          "missing type"))
+    test.assert(complains(doc_with_components(obj([("securitySchemes",
+                                                     obj([("S", obj([("type", sv("apiKey"))]))]))])),
+                          "missing name"))
+    test.assert(complains(doc_with_components(obj([("securitySchemes",
+                                                     obj([("S", obj([("type", sv("apiKey")),
+                                                                     ("name", sv("k")),
+                                                                     ("in", sv("body"))]))]))])),
+                          "query, header or cookie"))
+    test.assert(complains(doc_with_components(obj([("securitySchemes",
+                                                     obj([("S", obj([("type", sv("http"))]))]))])),
+                          "missing scheme"))
+    test.assert(complains(doc_with_components(obj([("securitySchemes",
+                                                     obj([("S",
+                                                           obj([("type", sv("openIdConnect"))]))]))])),
+                          "missing openIdConnectUrl"))
+    test.assert(complains(doc_with_components(obj([("securitySchemes",
+                                                     obj([("S", obj([("type", sv("magic"))]))]))])),
+                          "a security scheme type"))
+
+    test.case("a reference in a scheme position is followed, so a scheme is resolvable from elsewhere")
+    let aliased = doc_with_components(obj([("securitySchemes",
+                                            obj([("S", ref("#/components/securitySchemes/Real")),
+                                                 ("Real", obj([("type", sv("http")),
+                                                               ("scheme", sv("basic"))]))]))]))
+    match oapijson.from_json(aliased)
+        Ok(d)  =>
+            test.assert(list.len(d.components.security_schemes) == 2)
+        Err(_) => test.assert(false)
+
+    test.case("an operation with no `operationId` is legal, and reads as no id rather than as a complaint")
+    match oapijson.from_json(doc_with_operation(obj([("responses", obj([("200", ok_json())]))])))
+        Ok(d)  => test.assert(d.paths[0].operations[0].operation_id == "")
+        Err(_) => test.assert(false)
+
+    test.case("a path item's own `parameters`, which are merged into every operation")
+    test.assert(complains(obj([("openapi", sv("3.1.0")),
+                               ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+                               ("paths", obj([("/x", obj([("parameters", arr([sv("p")])),
+                                                          ("get", obj([("responses",
+                                                                        obj([("200", ok_json())]))]))]))]))]),
+                          "/parameters/0"))
+
+    test.case("a header's schema is refused where a schema belongs, like any other schema position")
+    test.assert(complains(response_plus("headers", obj([("X", obj([("schema", json.int(1))]))])),
+                          "/headers/X/schema"))
+
+    test.case("`components` itself must be an object, before any section is looked at")
+    test.assert(complains(obj([("openapi", sv("3.1.0")),
+                               ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+                               ("paths", obj([])),
+                               ("components", json.int(1))]),
+                          "/components"))
+
+    test.case("an `apiKey` scheme with no `in` is refused like any other missing member")
+    test.assert(complains(doc_with_components(obj([("securitySchemes",
+                                                     obj([("S", obj([("type", sv("apiKey")),
+                                                                     ("name", sv("k"))]))]))])),
+                          "missing in"))
+
+    test.case("a `\$ref` that lands on something that is not an object is refused, not read as empty")
+    test.assert(complains(doc_with_operation(op_plus("responses",
+                                                     obj([("200", ref("#/info/title"))]))),
+                          "object belongs"))
+
+    test.case("a schema may name another document, which is left as it is for the host to fetch")
+    let external_schema = doc_with_components(obj([("schemas",
+                                                    obj([("Pet",
+                                                          ref("https://example.com/pet.json#/Pet"))]))]))
+    match oapijson.from_json(external_schema)
+        Ok(d)  => test.assert(list.contains(oapidoc.external_refs(d), "https://example.com/pet.json#/Pet"))
+        Err(_) => test.assert(false)
+
+    test.case("a document with no `paths` member at all is a document with no paths")
+    match oapijson.from_json(obj([("openapi", sv("3.1.0")),
+                                  ("info", obj([("title", sv("T")), ("version", sv("1"))]))]))
+        Ok(d)  => test.assert(list.len(d.paths) == 0)
+        Err(_) => test.assert(false)
+
+    test.case("`from_json` on a value that is not an object, and on text that is not JSON")
+    match oapijson.from_json(json.int(1))
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(e.message() != "")
+    match oapijson.from_json_text("not json")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.index(e.message(), "not JSON") != None)
+
+    test.case("and the lenient parser is the one that names six faults instead of one")
+    let two_faults = obj([("openapi", sv("3.1.0")),
+                          ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+                          ("paths", obj([("not-a-template",
+                                          obj([("get", obj([("operationId", sv("x")),
+                                                            ("responses", obj([("200", ok_json())]))]))]))]))])
+    match oapijson.from_json_lenient(two_faults)
+        Some((d, errs)) =>
+            test.assert(d.info.title == "T")
+            test.assert(list.len(errs) > 0)
+        None            => test.assert(false)
+
+    test.case("a version it does not read is refused rather than partly read, in both parsers")
+    let old = obj([("openapi", sv("3.0.3")),
+                   ("info", obj([("title", sv("T")), ("version", sv("1"))])),
+                   ("paths", obj([]))])
+    test.assert(complains(old, "3.0.3 is not a version this package reads"))
+    match oapijson.from_json_lenient(old)
+        Some((_, errs)) =>
+            var refused = false
+            for e in errs
+                match e
+                    OapiUnsupportedVersion(_) =>
+                        refused = true
+                    _                         => ()
+            test.assert(refused)
+        None            => test.assert(false)
+
+    test.case("and a document with no version member at all says that instead")
+    let unversioned = obj([("info", obj([("title", sv("T")), ("version", sv("1"))])),
+                           ("paths", obj([]))])
+    match oapijson.from_json_lenient(unversioned)
+        Some((_, errs)) =>
+            var named = false
+            for e in errs
+                match e
+                    OapiMissingField(_, field_name) =>
+                        named = field_name == "openapi"
+                    _                               => ()
+            test.assert(named)
+        None            => test.assert(false)
+
+    test.case("the lenient parser answers None for a value that is not an object")
+    match oapijson.from_json_lenient(json.int(1))
+        Some(_) => test.assert(false)
+        None    => test.assert(true)
+
+    test.case("and the two questions a caller asks before parsing: is this a document, and which version")
+    test.assert(oapijson.looks_like_document(doc_with_operation(op_plus("summary", sv("s")))))
+    test.assert(not oapijson.looks_like_document(json.array([])))
+    test.assert(oapijson.declared_version(minimal_json()) == "3.1.0")
+    test.assert(list.contains(oapijson.supported_versions(), "3.1.1"))
+
+// ── The serialisation table ──────────────────────────────────────────
+
+// The raw values as one line, joined the way a query string joins them.
+fn raws_text(xs: [Str]) -> Str
+    str.join(xs, "&")
+
+// Whether a parameter's raw values decode to a value.
+fn decodes(p: oapidoc.OapiParam, raws: [Str], want: JsonValueH) -> Bool
+    match oapivalid.decode_param(p, raws)
+        Some(v) => json.equals(v, want)
+        None    => false
+
+// Whether a parameter's raw values are no value of it at all.
+fn refuses(p: oapidoc.OapiParam, raws: [Str]) -> Bool
+    oapivalid.decode_param(p, raws) == None
+
+// Whether a value encodes to a line of raw values.
+fn encodes(p: oapidoc.OapiParam, value: JsonValueH, want: Str) -> Bool
+    raws_text(oapivalid.encode_param(p, value)) == want
+
+// An array of three numbers, which is the value most rows of the table
+// are written for.
+fn three() -> JsonValueH
+    json.array([json.int(3), json.int(4), json.int(5)])
+
+// The object most rows of the object table are written for.
+fn colour() -> JsonValueH
+    obj([("R", json.int(100)), ("G", json.int(200)), ("B", json.int(150))])
+
+@test
+fn test_the_serialisation_table_decodes_and_encodes_every_style() [io]
+    // OAS 3.1 §4.8.11.5's table, one row per style and explode flag, in
+    // both directions. `?tags=a,b` and `?tags=a&tags=b` are the same
+    // parameter under two combinations, so a validator that knew one of
+    // them rejects half the clients that exist; the reverse direction is
+    // what a client generating a request needs, and the two disagreeing
+    // would be worse than either being wrong.
+    test.case("an array, every style that has a spelling for one")
+    test.assert(decodes(styled_parameter("id", "form", true), ["3", "4", "5"], three()))
+    test.assert(encodes(styled_parameter("id", "form", true), three(), "3&4&5"))
+    test.assert(decodes(styled_parameter("id", "form", false), ["3,4,5"], three()))
+    test.assert(encodes(styled_parameter("id", "form", false), three(), "3,4,5"))
+    test.assert(decodes(styled_parameter("id", "simple", false), ["3,4,5"], three()))
+    test.assert(encodes(styled_parameter("id", "simple", false), three(), "3,4,5"))
+    test.assert(decodes(styled_parameter("id", "label", true), [".3.4.5"], three()))
+    test.assert(encodes(styled_parameter("id", "label", true), three(), ".3.4.5"))
+    test.assert(decodes(styled_parameter("id", "label", false), [".3,4,5"], three()))
+    test.assert(encodes(styled_parameter("id", "label", false), three(), ".3,4,5"))
+    test.assert(decodes(styled_parameter("id", "matrix", true), [";id=3;id=4;id=5"], three()))
+    test.assert(encodes(styled_parameter("id", "matrix", true), three(),
+                        ";id=3&;id=4&;id=5"))
+    test.assert(decodes(styled_parameter("id", "matrix", false), [";id=3,4,5"], three()))
+    test.assert(encodes(styled_parameter("id", "matrix", false), three(), ";id=3,4,5"))
+    test.assert(decodes(styled_parameter("id", "spaceDelimited", false), ["3 4 5"], three()))
+    test.assert(encodes(styled_parameter("id", "spaceDelimited", false), three(), "3 4 5"))
+    test.assert(decodes(styled_parameter("id", "pipeDelimited", false), ["3|4|5"], three()))
+    test.assert(encodes(styled_parameter("id", "pipeDelimited", false), three(), "3|4|5"))
+
+    test.case("and the exploded matrix spelling arrives as one raw value as well as in three")
+    test.assert(decodes(styled_parameter("id", "matrix", true), [";id=3", ";id=4", ";id=5"],
+                        three()))
+
+    test.case("an object, every style that has a spelling for one")
+    test.assert(decodes(object_parameter("form", true), ["R=100", "G=200", "B=150"], colour()))
+    test.assert(encodes(object_parameter("form", true), colour(), "R=100&G=200&B=150"))
+    test.assert(decodes(object_parameter("form", false), ["R,100,G,200,B,150"], colour()))
+    test.assert(encodes(object_parameter("form", false), colour(), "R,100,G,200,B,150"))
+    test.assert(decodes(object_parameter("simple", true), ["R=100,G=200,B=150"], colour()))
+    test.assert(encodes(object_parameter("simple", true), colour(), "R=100,G=200,B=150"))
+    test.assert(decodes(object_parameter("simple", false), ["R,100,G,200,B,150"], colour()))
+    test.assert(encodes(object_parameter("simple", false), colour(), "R,100,G,200,B,150"))
+    test.assert(decodes(object_parameter("label", true), [".R=100.G=200.B=150"], colour()))
+    test.assert(encodes(object_parameter("label", true), colour(), ".R=100.G=200.B=150"))
+    test.assert(decodes(object_parameter("label", false), [".R,100,G,200,B,150"], colour()))
+    test.assert(encodes(object_parameter("label", false), colour(), ".R,100,G,200,B,150"))
+    test.assert(decodes(object_parameter("matrix", true), [";R=100;G=200;B=150"], colour()))
+    test.assert(encodes(object_parameter("matrix", true), colour(), ";R=100&;G=200&;B=150"))
+    test.assert(decodes(object_parameter("matrix", false), [";color=R,100,G,200,B,150"], colour()))
+    test.assert(encodes(object_parameter("matrix", false), colour(), ";color=R,100,G,200,B,150"))
+    test.assert(decodes(object_parameter("spaceDelimited", false), ["R 100 G 200 B 150"],
+                        colour()))
+    test.assert(encodes(object_parameter("spaceDelimited", false), colour(), "R 100 G 200 B 150"))
+    test.assert(decodes(object_parameter("pipeDelimited", false), ["R|100|G|200|B|150"],
+                        colour()))
+    test.assert(encodes(object_parameter("pipeDelimited", false), colour(), "R|100|G|200|B|150"))
+    test.assert(decodes(object_parameter("deepObject", true), ["color[R]=100", "color[G]=200",
+                                                               "color[B]=150"],
+                                                               colour()))
+    test.assert(encodes(object_parameter("deepObject", true), colour(),
+                        "color[R]=100&color[G]=200&color[B]=150"))
+
+    test.case("every row of the table round-trips, which is the one property that must hold whatever a row says")
+    for p in [styled_parameter("id", "form", true), styled_parameter("id", "form", false),
+              styled_parameter("id", "simple", false), styled_parameter("id", "simple", true),
+              styled_parameter("id", "label", true), styled_parameter("id", "label", false),
+              styled_parameter("id", "matrix", true), styled_parameter("id", "matrix", false),
+              styled_parameter("id", "spaceDelimited", false),
+              styled_parameter("id", "pipeDelimited", false)]
+        test.assert(decodes(p, oapivalid.encode_param(p, three()), three()))
+
+    for p in [object_parameter("form", true), object_parameter("form", false),
+              object_parameter("simple", true), object_parameter("simple", false),
+              object_parameter("label", true), object_parameter("label", false),
+              object_parameter("matrix", true), object_parameter("matrix", false),
+              object_parameter("spaceDelimited", false), object_parameter("pipeDelimited", false),
+              object_parameter("deepObject", true)]
+        test.assert(decodes(p, oapivalid.encode_param(p, colour()), colour()))
+
+    test.case("a parameter with no schema at all falls back to the shape of the value")
+    test.assert(decodes(bare_param("p"), ["7"], json.int(7)))
+    test.assert(decodes(bare_param("p"), ["true"], json.bool(true)))
+    test.assert(decodes(bare_param("p"), ["1.5"], json.float(1.5)))
+    test.assert(decodes(bare_param("p"), ["a"], json.string("a")))
+
+    test.case("a schema that declares a type reads the value as that type")
+    test.assert(decodes(typed_param("p", "string"), ["7"], sv("7")))
+    test.assert(decodes(typed_param("p", "boolean"), ["true"], json.bool(true)))
+    test.assert(decodes(typed_param("p", "integer"), ["12"], json.int(12)))
+    test.assert(decodes(typed_param("p", "number"), ["1.5"], json.float(1.5)))
+
+    test.case("and a value that cannot be one of that type is refused rather than guessed")
+    test.assert(not decodes(typed_param("p", "integer"), ["abc"], json.null()))
+    test.assert(not decodes(typed_param("p", "boolean"), ["yes"], json.null()))
+
+    test.case("a scalar is one raw value, and several are a list")
+    test.assert(encodes(typed_param("p", "integer"), json.int(7), "7"))
+    test.assert(not decodes(typed_param("p", "integer"), ["7", "8"], three()))
+    test.assert(decodes(typed_param("p", "integer"), ["7", "8"],
+                        json.array([json.int(7), json.int(8)])))
+
+    test.case("an object written with an odd number of items is refused, not guessed at")
+    test.assert(not decodes(object_parameter("form", false), ["R,100,G"], json.null()))
+
+    test.case("a parameter that is not there has no value, and a null has no raws")
+    test.assert(oapivalid.decode_param(styled_parameter("id", "form", true), []) == None)
+    test.assert(list.len(oapivalid.encode_param(styled_parameter("id", "form", true),
+                                                json.null())) == 0)
+    test.assert(list.len(oapivalid.encode_param(object_parameter("form", true),
+                                                json.object([]))) == 0)
+
+    test.case("a label value that arrives without its dot is its own characters, because a client that writes one is not wrong about the value")
+    test.assert(decodes(param_of("id", "label", false, "string"), ["7"], json.string("7")))
+
+    test.case("a deep object member that never becomes a `k=v` pair is no value under either bracket")
+    test.assert(refuses(object_parameter("deepObject", true), ["color[R"]))
+    test.assert(refuses(object_parameter("deepObject", true), ["color[R]"]))
+
+    test.case("an empty raw is no value at all, and neither is one that is not the number its schema declares")
+    test.assert(refuses(styled_parameter("id", "form", false), [""]))
+    test.assert(refuses(typed_param("price", "number"), ["x"]))
+
+    test.case("a false is a boolean value rather than a missing one, and an empty array encodes to no raws")
+    test.assert(decodes(typed_param("flag", "boolean"), ["false"], json.bool(false)))
+    test.assert(encodes(typed_param("tags", "array"), json.array([]), ""))
+
+    test.case("the names of the failure locations are the names a service answers with")
+    test.assert(oapivalid.failure_in_name(OapiFailPath) == "path")
+    test.assert(oapivalid.failure_in_name(OapiFailQuery) == "query")
+    test.assert(oapivalid.failure_in_name(OapiFailHeader) == "header")
+    test.assert(oapivalid.failure_in_name(OapiFailCookie) == "cookie")
+    test.assert(oapivalid.failure_in_name(OapiFailBody) == "body")
+    test.assert(oapivalid.failure_in_name(OapiFailRequest) == "request")
+    test.assert(oapivalid.failure_in_name(OapiFailResponse) == "response")
+
+// ── Compiling and validating ─────────────────────────────────────────
+
+fn int_json() -> JsonValueH
+    obj([("type", sv("integer"))])
+
+fn str_json() -> JsonValueH
+    obj([("type", sv("string"))])
+
+fn detail_json() -> JsonValueH
+    obj([("type", sv("object")), ("required", arr([sv("detail")])),
+         ("properties", obj([("detail", obj([("type", sv("string"))]))]))])
+
+fn pet_json() -> JsonValueH
+    obj([("type", sv("object")), ("required", arr([sv("id")])),
+         ("properties", obj([("id", int_json()), ("name", str_json())]))])
+
+fn val_media(mt: Str, schema: oapidoc.OapiSchemaRef) -> oapidoc.OapiMediaType
+    let m = OapiMediaType { media_type: mt, schema: schema, example: json.null() }
+    m
+
+fn val_param(name: Str, location: oapidoc.OapiParamIn, required: Bool, style: oapidoc.OapiStyle,
+             explode: Bool, schema: oapidoc.OapiSchemaRef) -> oapidoc.OapiParam
+    let p = OapiParam { name: name, location: location, description: "",
+                        required: required, deprecated: false, style: style,
+                        explode: explode, schema: schema }
+    p
+
+fn val_op(method: oapidoc.OapiMethod, id: Str, ok: oapidoc.OapiResponse) -> oapidoc.OapiOperation
+    oapidoc.operation(method, id, ok)
+
+// An operation whose whole security is one requirement naming these
+// schemes: an AND, so a request must carry something for every one.
+fn secured_op(id: Str, names: [(Str, [Str])]) -> oapidoc.OapiOperation
+    let ok = oapidoc.response("200", "ok")
+    var op = oapidoc.operation(OapiGet, id, ok)
+    op = OapiOperation { method: op.method, operation_id: op.operation_id, summary: "",
+                         description: "", tags: [], parameters: [], request_body: None,
+                         responses: [ok], security: [OapiSecurityReq { schemes: names }],
+                         has_own_security: true, deprecated: false }
+    op
+
+// A JSON Pointer followed through a rendered document.
+//
+// The oracle for a failure's `schema_location`: the pointer names a
+// place in the document only if walking it finds one, and a pointer
+// that names nothing is the one thing that field exists to avoid.
+fn pointed(root: JsonValueH, pointer: Str) -> Bool
+    var cur = root
+    var ok = true
+    var i = 0
+    for raw in str.split(pointer, "/")
+        if i > 0
+            let seg = str.replace(str.replace(raw, "~1", "/"), "~0", "~")
+            match json.get(cur, seg)
+                Some(member) =>
+                    cur = member
+                None         =>
+                    match str.to_int(seg)
+                        Some(n) =>
+                            match json.index(cur, n)
+                                Some(item) =>
+                                    cur = item
+                                None       =>
+                                    ok = false
+                        None    =>
+                            ok = false
+        i = i + 1
+    ok
+
+// Whether every `schema_location` of a list of failures is a place in
+// the document rather than a string.
+fn locations_resolve(root: JsonValueH, fs: [oapivalid.OapiFailure]) -> Bool
+    for f in fs
+        if not pointed(root, f.schema_location)
+            return false
+    true
+
+// The one failure a request earned, as its report line, or a line that
+// says the count was wrong — so a case that expected one failure reads
+// as a failure rather than as a missing assertion.
+fn only_text(fs: [oapivalid.OapiFailure]) -> Str
+    if list.len(fs) != 1
+        return "EXPECTED ONE FAILURE, GOT ${str.from_int(list.len(fs))}"
+    match list.first(fs)
+        Some(f) => oapivalid.failure_text(f)
+        None    => "NO FAILURE"
+
+// A service: a templated path with inline schemas on it, a response
+// that is a `$ref`, a response keyed `4XX`, one keyed `default`, a
+// request body that is required, and a security scheme of every kind
+// this package can and cannot see.
+fn service_doc() -> oapidoc.OapiDoc
+    let pet_id = val_param("petId", OapiInPath, true, OapiStyleSimple, false,
+                           OapiSchemaInline(int_json()))
+    let limit = val_param("limit", OapiInQuery, false, OapiStyleForm, true,
+                          OapiSchemaInline(int_json()))
+    let filter = val_param("filter", OapiInQuery, false, OapiStyleDeepObject, true,
+                           OapiSchemaInline(obj([("type", sv("object"))])))
+    let trace = val_param("X-Trace", OapiInHeader, true, OapiStyleSimple, false,
+                          OapiSchemaInline(str_json()))
+    let session = val_param("session", OapiInCookie, true, OapiStyleForm, true,
+                            OapiSchemaInline(str_json()))
+    let rate = OapiHeaderSpec { name: "X-Rate", description: "", required: false,
+                                deprecated: false,
+                                schema: OapiSchemaInline(obj([("type", sv("integer")),
+                                                              ("maximum", json.int(100))])) }
+    var ok = oapidoc.with_content(oapidoc.response("200", "the pet"), "application/json",
+                                  OapiRefLocal("#/components/schemas/RefPet"))
+    ok = OapiResponse { status: ok.status, description: ok.description, headers: [rate],
+                        content: ok.content }
+    let no_pet = oapidoc.with_content(oapidoc.response("4XX", "no such pet"), "application/json",
+                                      OapiSchemaInline(detail_json()))
+    var get = val_op(OapiGet, "getPet", ok)
+    get = OapiOperation { method: get.method, operation_id: get.operation_id, summary: "",
+                          description: "", tags: [],
+                          parameters: [pet_id, limit, filter, trace, session],
+                          request_body: None, responses: [ok, no_pet],
+                          security: [OapiSecurityReq { schemes: [("apiKey", [])] }],
+                          has_own_security: true, deprecated: false }
+    let created = oapidoc.with_content(oapidoc.response("201", "created"), "application/json",
+                                       OapiSchemaInline(pet_json()))
+    let fallback = oapidoc.with_content(oapidoc.response("default", "anything"), "application/json",
+                                        OapiSchemaInline(detail_json()))
+    let body = OapiRequestBody { description: "", required: true,
+                                 content: [val_media("application/json",
+                                                     OapiSchemaInline(pet_json())),
+                                           val_media("application/*",
+                                                     OapiSchemaInline(detail_json()))] }
+    var post = val_op(OapiPost, "createPet", created)
+    post = OapiOperation { method: post.method, operation_id: post.operation_id, summary: "",
+                           description: "", tags: [], parameters: [pet_id],
+                           request_body: Some(body), responses: [created, fallback],
+                           security: [], has_own_security: false, deprecated: false }
+    let star = oapidoc.with_content(oapidoc.response("200", "anything"), "*/*",
+                                    OapiSchemaInline(str_json()))
+    let schemes = [("apiKey", OapiSecApiKey("X-Key", OapiInHeader, "")),
+                   ("queryKey", OapiSecApiKey("key", OapiInQuery, "")),
+                   ("cookieKey", OapiSecApiKey("key", OapiInCookie, "")),
+                   ("bearer", OapiSecHttp("bearer", "", "")),
+                   ("oauth", OapiSecOAuth2(obj([("implicit",
+                                                 obj([("authorizationUrl", sv("https://x/auth")),
+                                                      ("scopes", obj([]))]))]),
+                                                      "")),
+                   ("oidc", OapiSecOpenIdConnect("https://x/.well-known/openid-configuration", "")),
+                   ("mtls", OapiSecMutualTls(""))]
+    let comps = OapiComponents { schemas: [OapiNamedSchema { name: "Pet",
+                                                             schema: pet_json() },
+                                           OapiNamedSchema { name: "RefPet",
+                                                             schema: obj([("\$ref", sv("#/components/schemas/Pet"))]) }],
+                                 responses: [], parameters: [], request_bodies: [],
+                                 headers: [], security_schemes: schemes }
+    OapiDoc { openapi: "3.1.0",
+              info: OapiInfo { title: "Pet Store", summary: "", description: "",
+                               terms_of_service: "",
+                               contact: OapiContact { name: "", url: "", email: "" },
+                               license: OapiLicense { name: "", identifier: "", url: "" },
+                               version: "1.0.0" },
+              servers: [],
+              paths: [oapidoc.with_operation(oapidoc.path_item("/pets/{petId}", get), post),
+                      oapidoc.path_item("/public", val_op(OapiGet, "listPublic", star)),
+                      oapidoc.path_item("/bearer", secured_op("bearerThing", [("bearer", [])])),
+                      oapidoc.path_item("/both", secured_op("bothThings",
+                                                            [("apiKey", []), ("bearer", [])])),
+                      oapidoc.path_item("/querykey", secured_op("queryThing", [("queryKey", [])])),
+                      oapidoc.path_item("/cookiekey", secured_op("cookieThing", [("cookieKey", [])])),
+                      oapidoc.path_item("/oidc", secured_op("oidcThing", [("oidc", [])])),
+                      oapidoc.path_item("/oauth", secured_op("oauthThing", [("oauth", [])])),
+                      oapidoc.path_item("/mtls", secured_op("mtlsThing", [("mtls", [])]))],
+              webhooks: [], components: comps, security: [], tags: [], extensions: [] }
+
+// The request headers a well-formed request to the service carries.
+fn service_headers() -> [(Str, Str)]
+    [("X-Trace", "t"), ("Cookie", "session=abc"), ("X-Key", "k"),
+     ("Authorization", "Bearer t"), ("Content-Type", "application/json")]
+
+@test
+fn test_compiling_a_service_carries_its_operations_and_its_schemas() [io]
+    test.case("the fixture is a legal document, which is what makes the compile below the whole of the assertion")
+    let doc = service_doc()
+    test.assert(list.len(oapidoc.check(doc)) == 0)
+
+    test.case("compiling it answers every operation and a schema for every position")
+    match oapivalid.compile(doc, schcompile.registry())
+        // cov: skip — the document above is legal and the assertions below say so; the failing direction is the next test
+        Err(e) => test.assert(e.message() == "")
+        Ok(c)  =>
+            test.assert(c.operation_count == 10)
+            test.assert(c.schema_count > 0)
+            test.assert(not c.has_annotation_formats)
+
+            test.case("an inline schema under a TEMPLATED path compiles, which needs the pointer in the reference percent-encoded")
+            // `/pets/{petId}` puts braces in every pointer under it, and
+            // a raw brace is not a URI character: schema-nv refused the
+            // whole document before `ref_wrapper` escaped them.
+            test.assert(list.len(oapivalid.validate_request(c, "get", "/pets/7?limit=x",
+                                                            service_headers(),
+                                                            json.null())) == 1)
+
+            test.case("a schema a format annotation in it is reported as such")
+            var withfmt = oapidoc.document("X", "1")
+            withfmt = oapidoc.with_component_schema(withfmt, "F", obj([("type", sv("string")),
+                                                                       ("format", sv("email"))]))
+            match oapivalid.compile(withfmt, schcompile.registry())
+                Ok(fc) => test.assert(fc.has_annotation_formats)
+                Err(_) => test.assert(false)
+
+    test.case("two operations whose schema is the same \$ref share one compiled schema")
+    let shared_ok = oapidoc.with_content(oapidoc.response("200", "ok"), "application/json",
+                                         OapiRefLocal("#/components/schemas/Pet"))
+    var shared = oapidoc.document("Z", "1")
+    shared = oapidoc.with_component_schema(shared, "Pet", pet_json())
+    shared = oapidoc.with_path(shared, oapidoc.path_item("/a",
+                                                         oapidoc.operation(OapiGet, "a", shared_ok)))
+    shared = oapidoc.with_path(shared, oapidoc.path_item("/b",
+                                                         oapidoc.operation(OapiGet, "b", shared_ok)))
+    match oapivalid.compile(shared, schcompile.registry())
+        Ok(sc) =>
+            test.assert(sc.operation_count == 2)
+            test.assert(sc.schema_count == 1)
+        Err(_) => test.assert(false)
+
+@test
+fn test_compiling_refuses_a_document_that_does_not_check() [io]
+    test.case("a \$ref to a component that is not there")
+    var dangling = oapidoc.document("Y", "1")
+    dangling = oapidoc.with_component_schema(dangling, "Bad",
+                                             obj([("\$ref", sv("#/components/schemas/Missing"))]))
+    match oapivalid.compile(dangling, schcompile.registry())
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(e.message() == "nothing is at #/components/schemas/Missing")
+
+    test.case("two operations sharing an operationId")
+    var twin = oapidoc.document("Y", "1")
+    twin = oapidoc.with_path(twin, oapidoc.path_item("/x", oapidoc.operation(OapiGet, "twin",
+                                                                            oapidoc.response("200", "ok"))))
+    twin = oapidoc.with_path(twin, oapidoc.path_item("/y", oapidoc.operation(OapiGet, "twin",
+                                                                            oapidoc.response("200", "ok"))))
+    match oapivalid.compile(twin, schcompile.registry())
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(e.message() == "two operations share the id twin")
+
+@test
+fn test_a_request_reaches_its_operation_or_says_why_not() [io]
+    match oapivalid.compile(service_doc(), schcompile.registry())
+        Err(e) => test.assert(e.message() == "")
+        Ok(c)  =>
+            let none: [(Str, Str)] = []
+            test.case("a path no template matches names no operation, and names the reason")
+            test.assert(oapivalid.operation_pointer(c, "get", "/nope") == None)
+            test.assert(only_text(oapivalid.validate_request(c, "get", "/nope", none, json.null()))
+                        == "request: no path template matches /nope")
+            test.assert(only_text(oapivalid.validate_request(c, "get", "/pets", none, json.null()))
+                        == "request: no path template matches /pets")
+
+            test.case("a path whose last segment is empty is not the template that needs it filled")
+            test.assert(only_text(oapivalid.validate_request(c, "get", "/pets/", none, json.null()))
+                        == "request: no path template matches /pets/")
+
+            test.case("a method the path does not describe names the ones it does")
+            test.assert(only_text(oapivalid.validate_request(c, "put", "/pets/7", none, json.null()))
+                        == "request: /pets/7 describes get, post and not put")
+
+            test.case("a path that reaches an operation answers its pointer")
+            test.assert(oapivalid.operation_pointer(c, "get", "/pets/7")
+                        == Some("/paths/~1pets~1{petId}/get"))
+            test.assert(oapivalid.operation_pointer(c, "post", "/pets/7")
+                        == Some("/paths/~1pets~1{petId}/post"))
+
+@test
+fn test_a_requests_parameters_are_decoded_and_then_checked() [io]
+    match oapivalid.compile(service_doc(), schcompile.registry())
+        Err(e) => test.assert(e.message() == "")
+        Ok(c)  =>
+            let none: [(Str, Str)] = []
+            test.case("a request that carries none of the required parameters is told about each, and about its security")
+            let bare = oapivalid.validate_request(c, "get", "/pets/7", none, json.null())
+            test.assert(list.len(bare) == 3)
+            test.assert(only_text([bare[0]])
+                        == "request: nothing in the request satisfies apiKey")
+            test.assert(only_text([bare[1]])
+                        == "header X-Trace: required and not in the request (/paths/~1pets~1{petId}/get/parameters/3/schema)")
+            test.assert(only_text([bare[2]])
+                        == "cookie session: required and not in the request (/paths/~1pets~1{petId}/get/parameters/4/schema)")
+            test.assert(locations_resolve(c.root, bare))
+
+            test.case("a query parameter that cannot be the type its schema declares")
+            let bad = oapivalid.validate_request(c, "get", "/pets/7?limit=x", service_headers(),
+                                                 json.null())
+            test.assert(only_text(bad)
+                        == "query limit: not a value of the declared integer (/paths/~1pets~1{petId}/get/parameters/1/schema)")
+            test.assert(locations_resolve(c.root, bad))
+
+            test.case("the same request with a value it can be is a match")
+            test.assert(list.len(oapivalid.validate_request(c, "get", "/pets/7?limit=3",
+                                                            service_headers(), json.null())) == 0)
+            test.assert(list.len(oapivalid.validate_request(c, "get", "/pets/7?filter[R]=3",
+                                                            service_headers(), json.null())) == 0)
+
+            test.case("a request with a query string is split at the ? and one without is not")
+            test.assert(list.len(oapivalid.validate_request(c, "get",
+                                                            "/pets/7?limit=3&filter[G]=2",
+                                                            service_headers(), json.null())) == 0)
+            test.assert(list.len(oapivalid.validate_request_parts(c, "get", "/pets/7", "limit=3",
+                                                                  service_headers(), json.null())) == 0)
+
+            test.case("a cookie jar that carries another cookie carries neither this one nor a reason to stop looking")
+            test.assert_eq_str(only_text(oapivalid.validate_request(c, "get", "/pets/7",
+                                                                    [("X-Trace", "t"),
+                                                                     ("X-Key", "k"),
+                                                                     ("Cookie", "other=1")],
+                                                                    json.null())),
+                               "cookie session: required and not in the request (/paths/~1pets~1{petId}/get/parameters/4/schema)")
+
+            test.case("only the failures of one location, for a service that answers each differently")
+            test.assert(list.len(oapivalid.failures_in(bad, OapiFailQuery)) == 1)
+            test.assert(list.len(oapivalid.failures_in(bad, OapiFailPath)) == 0)
+
+            test.case("the failures as problem+json")
+            let js = oapivalid.failures_json(bad)
+            test.assert((json.get_str(js, "title") ?? "")
+                        == "the request does not match its document")
+            test.assert((json.get_int(js, "status") ?? 0) == 400)
+            match json.get(js, "errors")
+                Some(errors) =>
+                    test.assert((json.len(errors) ?? 0) == 1)
+                    match json.index(errors, 0)
+                        Some(first) =>
+                            test.assert((json.get_str(first, "location") ?? "") == "query")
+                            test.assert((json.get_str(first, "name") ?? "") == "limit")
+                            test.assert((json.get_str(first, "message") ?? "")
+                                        == "not a value of the declared integer")
+                            test.assert((json.get_str(first, "schema_location") ?? "")
+                                        == "/paths/~1pets~1{petId}/get/parameters/1/schema")
+                        None        => test.assert(false)
+                None         => test.assert(false)
+
+@test
+fn test_a_parameter_with_no_schema_says_shape_rather_than_naming_a_type() [io]
+    // A parameter may declare no schema, which constrains nothing — and
+    // a value that is not a value of nothing is still a value the
+    // request got wrong.  "not a value of the declared shape" is the
+    // line for it, rather than a type the document never wrote.
+    let d = cdoc("/things", [bare_param("q")])
+    match oapivalid.compile(d, schcompile.registry())
+        Err(e) => test.assert(e.message() == "")
+        Ok(c)  =>
+            test.assert(only_text(oapivalid.validate_request(c, "get", "/things?q=", [], json.null()))
+                        == "query q: not a value of the declared shape (/paths/~1things/get/parameters/0/schema)")
+            test.assert(list.len(oapivalid.validate_request(c, "get", "/things?q=7", [], json.null())) == 0)
+
+@test
+fn test_a_body_on_an_operation_that_describes_none_is_a_failure_and_an_absent_optional_one_is_not() [io]
+    // The two directions of "there is no request body here": an
+    // operation that describes none has nothing to check a body with,
+    // and an operation that describes an optional one has nothing to
+    // insist on.
+    match oapivalid.compile(service_doc(), schcompile.registry())
+        Err(e) => test.assert(e.message() == "")
+        Ok(c)  =>
+            test.assert(only_text(oapivalid.validate_request(c, "get", "/pets/7", service_headers(),
+                                                             obj([("a", json.int(1))])))
+                        == "body: the operation describes no request body (/paths/~1pets~1{petId}/get/requestBody)")
+            test.assert(list.len(oapivalid.validate_request(c, "get", "/pets/7", service_headers(),
+                                                            json.null())) == 0)
+
+    let optional = oapidoc.with_path(oapidoc.document("Optional", "1.0.0"),
+                                     oapidoc.path_item("/things",
+                                                       dop(OapiPost, "make", [], Some(dbody(false)),
+                                                           [oapidoc.response("201", "made")],
+                                                           false, [], false)))
+    match oapivalid.compile(optional, schcompile.registry())
+        Err(e) => test.assert(e.message() == "")
+        Ok(c)  => test.assert(list.len(oapivalid.validate_request(c, "post", "/things", [],
+                                                                 json.null())) == 0)
+
+@test
+fn test_a_ref_with_siblings_names_the_component_the_rule_is_written_in() [io]
+    // OpenAPI 3.1 lets a `$ref` sit beside other members, and the
+    // members win where they are written: a schema that is a reference
+    // plus a description is the referenced schema, described here.  A
+    // failure's `schema_location` must still name a PLACE — walking
+    // `/components/schemas/Mid/$ref/required` finds a string, because
+    // `$ref` holds a pointer — so the chain is followed to the
+    // component that writes the rule, whether or not the `$ref` it
+    // passed through stood alone.
+    var d = oapidoc.document("Siblings", "3.1.0")
+    d = oapidoc.with_component_schema(d, "Pet", pet_json())
+    d = oapidoc.with_component_schema(d, "Mid",
+                                      obj([("\$ref", sv("#/components/schemas/Pet")),
+                                           ("description", sv("the pet"))]))
+    d = oapidoc.with_path(d, oapidoc.path_item("/pets",
+                                               dop(OapiPost, "make", [], Some(mid_body()),
+                                                   [oapidoc.response("201", "made")],
+                                                   false, [], false)))
+    match oapivalid.compile(d, schcompile.registry())
+        Err(e) => test.assert(e.message() == "")
+        Ok(c)  =>
+            let bad = oapivalid.validate_request(c, "post", "/pets",
+                                                 [("Content-Type", "application/json")],
+                                                 obj([("name", sv("rex"))]))
+            test.assert_eq_str(only_text(bad),
+                               "body: required property \"id\" is missing (/components/schemas/Pet/required)")
+            test.assert(locations_resolve(c.root, bad))
+
+@test
+fn test_a_schema_in_another_document_ends_the_walk_where_the_reference_is_written() [io]
+    // The one hop this package cannot take: a `$ref` naming a URI, whose
+    // rule lives in a document the READER supplied rather than in this
+    // one.  A failure's location stays a pointer into the document the
+    // caller holds — the position the reference is written at, which is
+    // where a reader goes to find it — rather than a `$ref` step that
+    // names a string.
+    let away = away_doc()
+    let base = oapidoc.operation(OapiPost, "make", oapidoc.response("201", "made"))
+    let op = OapiOperation { method: base.method, operation_id: base.operation_id,
+                             summary: base.summary, description: base.description,
+                             tags: base.tags, parameters: base.parameters,
+                             request_body: Some(away_body()), responses: base.responses,
+                             security: base.security, has_own_security: base.has_own_security,
+                             deprecated: base.deprecated }
+    var d = oapidoc.document("Home", "1.0.0")
+    d = oapidoc.with_path(d, oapidoc.path_item("/pets", op))
+    let seed = schcompile.with_document(schcompile.registry(), "https://other.example/x", away)
+    match oapivalid.compile(d, seed)
+        Err(e) => test.assert(e.message() == "")
+        Ok(c)  =>
+            let bad = oapivalid.validate_request(c, "post", "/pets",
+                                                 [("Content-Type", "application/json")], obj([]))
+            test.assert_eq_str(only_text(bad),
+                               "body: required property \"n\" is missing (/paths/~1pets/post/requestBody/content/application~1json/schema)")
+            test.assert(locations_resolve(c.root, bad))
+
+// A body whose schema is a reference into another document.
+fn away_body() -> oapidoc.OapiRequestBody
+    OapiRequestBody { description: "", required: true,
+                      content: [OapiMediaType { media_type: "application/json",
+                                                schema: oapidoc.OapiRefExternal(
+                                                    "https://other.example/x#/components/schemas/A"),
+                                                example: json.null() }] }
+
+// The other document: a schema that insists on an `n`, so a request
+// that carries none fails inside it.
+fn away_doc() -> JsonValueH
+    let schema = obj([("type", sv("object")), ("required", arr([sv("n")]))])
+    obj([("openapi", sv("3.1.0")),
+         ("info", obj([("title", sv("Away")), ("version", sv("1.0.0"))])),
+         ("paths", obj([])),
+         ("components", obj([("schemas", obj([("A", schema)]))]))])
+
+// A request body whose schema is a reference with a sibling member.
+fn mid_body() -> oapidoc.OapiRequestBody
+    OapiRequestBody { description: "", required: true,
+                      content: [OapiMediaType { media_type: "application/json",
+                                                schema: OapiSchemaInline(ref("#/components/schemas/Mid")),
+                                                example: json.null() }] }
+
+@test
+fn test_a_requests_body_is_checked_against_the_media_type_it_names() [io]
+    match oapivalid.compile(service_doc(), schcompile.registry())
+        Err(e) => test.assert(e.message() == "")
+        Ok(c)  =>
+            let no_body: [(Str, Str)] = [("X-Trace", "t"), ("Cookie", "session=abc"),
+                                         ("Authorization", "Bearer t")]
+            test.case("a request body the operation requires and the request does not carry")
+            test.assert(only_text(oapivalid.validate_request(c, "post", "/pets/7", no_body,
+                                                             json.null()))
+                        == "body: the operation requires a request body and the request has none (/paths/~1pets~1{petId}/post/requestBody/required)")
+
+            test.case("a Content-Type no media type of the body accepts")
+            let wrong_type = oapivalid.validate_request(c, "post", "/pets/7",
+                                                 [("X-Trace", "t"), ("Cookie", "session=abc"),
+                                                  ("Content-Type", "text/csv")],
+                                                 obj([("id", json.int(1))]))
+            test.assert(only_text(wrong_type)
+                        == "body: no media type of the request body accepts text/csv (/paths/~1pets~1{petId}/post/requestBody/content)")
+
+            test.case("a body a schema-keyword rule refuses, naming the instance and the rule")
+            let wrong = oapivalid.validate_request(c, "post", "/pets/7", service_headers(),
+                                                   obj([("id", sv("x"))]))
+            test.assert(only_text(wrong)
+                        == "body: expected integer, found string at /id (/paths/~1pets~1{petId}/post/requestBody/content/application~1json/schema/properties/id/type)")
+            test.assert(locations_resolve(c.root, wrong))
+
+            test.case("and a body the schema accepts is a match")
+            test.assert(list.len(oapivalid.validate_request(c, "post", "/pets/7",
+                                                            service_headers(),
+                                                            obj([("id", json.int(1)),
+                                                                 ("name", sv("n"))]))) == 0)
+
+            test.case("a media type family accepts a type of its own family")
+            test.assert(oapivalid.content_type_for(c, "post", "/pets/7", "application/xml")
+                        == "application/*")
+            test.assert(oapivalid.content_type_for(c, "post", "/pets/7", "application/json")
+                        == "application/json")
+            test.assert(oapivalid.content_type_for(c, "post", "/pets/7",
+                                                   "Application/JSON; charset=utf-8")
+                        == "application/json")
+
+            test.case("and an operation with no request body selects nothing, whatever is sent")
+            test.assert(oapivalid.content_type_for(c, "get", "/pets/7", "application/json") == "")
+            test.assert(oapivalid.content_type_for(c, "get", "/nope", "application/json") == "")
+
+@test
+fn test_a_response_is_looked_up_by_code_class_and_default() [io]
+    match oapivalid.compile(service_doc(), schcompile.registry())
+        Err(e) => test.assert(e.message() == "")
+        Ok(c)  =>
+            let hdrs = service_headers()
+            test.case("the exact code wins")
+            test.assert(list.len(oapivalid.validate_response(c, "get", "/pets/7", 200, hdrs,
+                                                             obj([("id", json.int(1))]))) == 0)
+
+            test.case("a response whose schema is a \$ref is checked, and the pointer names the component the rule is written in")
+            let bad = oapivalid.validate_response(c, "get", "/pets/7", 200, hdrs,
+                                                  obj([("name", sv("n"))]))
+            test.assert(only_text(bad)
+                        == "response: required property \"id\" is missing (/components/schemas/Pet/required)")
+            test.assert(locations_resolve(c.root, bad))
+
+            test.case("a class such as 4XX answers for every code in it")
+            test.assert(list.len(oapivalid.validate_response(c, "get", "/pets/7", 404, hdrs,
+                                                             obj([("detail", sv("gone"))]))) == 0)
+            test.assert(only_text(oapivalid.validate_response(c, "get", "/pets/7", 404, hdrs,
+                                                              obj([("nope", sv("gone"))])))
+                        == "response: required property \"detail\" is missing (/paths/~1pets~1{petId}/get/responses/4XX/content/application~1json/schema/required)")
+
+            test.case("and default answers for a code nothing else does")
+            test.assert(list.len(oapivalid.validate_response(c, "post", "/pets/7", 503, hdrs,
+                                                             obj([("detail", sv("down"))]))) == 0)
+
+            test.case("a code no response and no default answers for")
+            test.assert(only_text(oapivalid.validate_response(c, "get", "/pets/7", 500, hdrs,
+                                                              obj([])))
+                        == "response: no response for 500 and no default (/paths/~1pets~1{petId}/get/responses)")
+
+            test.case("a response to a path nothing describes")
+            test.assert(only_text(oapivalid.validate_response(c, "get", "/nope", 200, hdrs,
+                                                              json.null()))
+                        == "response: no path template matches /nope")
+
+            test.case("a */* media type takes what it is given and checks it")
+            let star: [(Str, Str)] = [("Content-Type", "text/plain")]
+            test.assert(list.len(oapivalid.validate_response(c, "get", "/public", 200, star,
+                                                             sv("hi"))) == 0)
+            test.assert(only_text(oapivalid.validate_response(c, "get", "/public", 200, star,
+                                                              json.int(1)))
+                        == "response: expected string, found number (/paths/~1public/get/responses/200/content/*~1*/schema/type)")
+
+            test.case("a header the response declares is checked against its schema")
+            let over: [(Str, Str)] = [("X-Trace", "t"), ("Cookie", "session=abc"),
+                                      ("Content-Type", "application/json"), ("X-Rate", "500")]
+            test.assert(only_text(oapivalid.validate_response(c, "get", "/pets/7", 200, over,
+                                                              obj([("id", json.int(1))])))
+                        == "response X-Rate: 500 is greater than the maximum of 100 (/paths/~1pets~1{petId}/get/responses/200/headers/X-Rate/schema/maximum)")
+
+            test.case("a header that is not even the type its schema declares is left to the caller")
+            let odd: [(Str, Str)] = [("X-Trace", "t"), ("Cookie", "session=abc"),
+                                     ("Content-Type", "application/json"), ("X-Rate", "abc")]
+            test.assert(list.len(oapivalid.validate_response(c, "get", "/pets/7", 200, odd,
+                                                             obj([("id", json.int(1))]))) == 0)
+
+@test
+fn test_the_security_a_document_states_is_checked_for_presence_only() [io]
+    match oapivalid.compile(service_doc(), schcompile.registry())
+        Err(e) => test.assert(e.message() == "")
+        Ok(c)  =>
+            let none: [(Str, Str)] = []
+            let key: [(Str, Str)] = [("X-Key", "k")]
+            let bearer: [(Str, Str)] = [("Authorization", "Bearer t")]
+            test.case("an api key in a header is visible to a function handed headers")
+            test.assert(oapivalid.security_present(c, "get", "/pets/7", key))
+            test.assert(not oapivalid.security_present(c, "get", "/pets/7", none))
+
+            test.case("an operation that requires nothing is public, and one whose path nothing reaches is not there")
+            test.assert(oapivalid.security_present(c, "get", "/public", none))
+            test.assert(not oapivalid.security_present(c, "get", "/nope", key))
+
+            test.case("http, oauth2 and openIdConnect are all the Authorization header, and the name is compared case-insensitively")
+            test.assert(oapivalid.security_present(c, "get", "/bearer", bearer))
+            test.assert(not oapivalid.security_present(c, "get", "/bearer", none))
+            test.assert(oapivalid.security_present(c, "get", "/oauth", bearer))
+            test.assert(oapivalid.security_present(c, "get", "/oidc",
+                                                   [("authorization", "Bearer t")]))
+
+            test.case("a requirement is an AND, so one header is not enough for two schemes")
+            let both: [(Str, Str)] = [("X-Key", "k"), ("Authorization", "Bearer t")]
+            test.assert(oapivalid.security_present(c, "get", "/both", both))
+            test.assert(not oapivalid.security_present(c, "get", "/both", key))
+
+            test.case("an api key in the query string or in a cookie, and a client certificate, are not things a header can show")
+            test.assert(not oapivalid.security_present(c, "get", "/querykey", key))
+            test.assert(not oapivalid.security_present(c, "get", "/cookiekey", key))
+            test.assert(not oapivalid.security_present(c, "get", "/mtls", bearer))
+
+// ── What changed, and whether it breaks anyone ───────────────────────
+
+// A schema of a declared type, written inline.
+fn dtyped(t: Str) -> oapidoc.OapiSchemaRef
+    OapiSchemaInline(obj([("type", sv(t))]))
+
+// A parameter, in the location named.
+fn dpar(name: Str, where_: oapidoc.OapiParamIn, required: Bool, t: Str) -> oapidoc.OapiParam
+    OapiParam { name: name, location: where_, description: "", required: required,
+                deprecated: false, style: OapiStyleSimple, explode: false,
+                schema: dtyped(t) }
+
+// A request body of one JSON media type.
+fn dbody(required: Bool) -> oapidoc.OapiRequestBody
+    OapiRequestBody { description: "", required: required,
+                      content: [OapiMediaType { media_type: "application/json",
+                                                schema: dtyped("object"),
+                                                example: json.null() }] }
+
+// An operation with everything a diff looks at spelled out.
+fn dop(method: oapidoc.OapiMethod, id: Str, params: [oapidoc.OapiParam],
+       body: ?oapidoc.OapiRequestBody, responses: [oapidoc.OapiResponse], deprecated: Bool,
+       security: [oapidoc.OapiSecurityReq], own_security: Bool) -> oapidoc.OapiOperation
+    OapiOperation { method: method, operation_id: id, summary: "", description: "",
+                    tags: [], parameters: params, request_body: body,
+                    responses: responses, security: security,
+                    has_own_security: own_security, deprecated: deprecated }
+
+// A path item that carries a shared parameter of its own: the list an
+// operation's own parameters are merged with.
+fn dshared(template: Str, name: Str, op: oapidoc.OapiOperation) -> oapidoc.OapiPathItem
+    var item = oapidoc.path_item(template, op)
+    OapiPathItem { path_template: item.path_template, summary: item.summary,
+                   description: item.description,
+                   parameters: [dpar(name, OapiInHeader, false, "string")],
+                   operations: item.operations }
+
+// A response with one media type on it.
+fn dresp(status: Str, media: Str) -> oapidoc.OapiResponse
+    oapidoc.with_content(oapidoc.response(status, "described"), media, dtyped("object"))
+
+// The document a release started from: one server, two components, a
+// path item with a shared header and a GET with one optional query
+// parameter, and a path that is about to go.
+fn diff_before() -> oapidoc.OapiDoc
+    var d = oapidoc.document("Pet Store", "1.0.0")
+    d = oapidoc.with_server(d, "https://old.example", "the old one")
+    d = oapidoc.with_component_schema(d, "Pet", obj([("type", sv("object"))]))
+    d = oapidoc.with_component_schema(d, "Gone", obj([("type", sv("string"))]))
+    d = oapidoc.with_path(d, dshared("/pets", "X-Trace",
+                                     dop(OapiGet, "listPets",
+                                         [dpar("limit", OapiInQuery, false, "integer")],
+                                         None, [dresp("200", "application/json")],
+                                         false, [], false)))
+    d = oapidoc.with_path(d, oapidoc.path_item("/gone",
+                                               oapidoc.operation(OapiGet, "goneOp",
+                                                                 oapidoc.response("200", "ok"))))
+    d
+
+// The document the release moved to: the server replaced, a component
+// changed and one added and one dropped, the GET renamed, deprecated,
+// re-parameterised, given a required body, a narrower response, a new
+// status and a security requirement, and one operation added.
+fn diff_after() -> oapidoc.OapiDoc
+    var d = oapidoc.document("Pet Store", "1.1.0")
+    d = oapidoc.with_server(d, "https://new.example", "the new one")
+    d = oapidoc.with_component_schema(d, "Pet", obj([("type", sv("object")), ("x", sv("y"))]))
+    d = oapidoc.with_component_schema(d, "Fresh", obj([("type", sv("number"))]))
+    d = oapidoc.with_path(d, dshared("/pets", "X-Trace2",
+                                     dop(OapiGet, "getPets",
+                                         [dpar("limit", OapiInQuery, true, "string"),
+                                          dpar("page", OapiInQuery, false, "integer"),
+                                          dpar("token", OapiInQuery, true, "string")],
+                                         Some(dbody(true)),
+                                         [dresp("200", "application/*"),
+                                          dresp("404", "application/json")],
+                                         true,
+                                         [OapiSecurityReq { schemes: [("apiKey", [])] }],
+                                         true)))
+    d = oapidoc.with_path(d, oapidoc.path_item("/new",
+                                               oapidoc.operation(OapiPost, "newOp",
+                                                                 oapidoc.response("201", "made"))))
+    d
+
+// The changes as one line, so a failure names the element that differs
+// rather than the whole run.
+fn dlines(cs: [oapidiff.OapiChange]) -> Str
+    let out: [Str] = list.map(cs, c => oapidiff.change_text(c))
+    list.join(out, " // ")
+
+fn dpointers(cs: [oapidiff.OapiChange]) -> Str
+    let out: [Str] = list.map(cs, c => oapidiff.change_pointer(c))
+    list.join(out, " // ")
+
+fn dmarks(cs: [oapidiff.OapiChange], who: oapidiff.OapiAudience) -> Str
+    var out: [Str] = []
+    for c in cs
+        if oapidiff.is_breaking(c, who)
+            out = list.push(out, "BREAKS")
+        else
+            out = list.push(out, "safe")
+    list.join(out, " // ")
+
+// The same two lines read back out of the JSON form.
+fn drewritten_texts(objs: [JsonValueH]) -> Str
+    let out: [Str] = list.map(objs, o => json.get_str(o, "change") ?? "")
+    list.join(out, " // ")
+
+fn drewritten_marks(objs: [JsonValueH]) -> Str
+    var out: [Str] = []
+    for o in objs
+        if json.get_bool(o, "breaking") ?? false
+            out = list.push(out, "BREAKS")
+        else
+            out = list.push(out, "safe")
+    list.join(out, " // ")
+
+@test
+fn test_a_diff_reports_the_meaning_and_not_the_file() [io]
+    let cs = oapidiff.diff(diff_before(), diff_after())
+    test.assert(list.len(cs) == 22)
+
+    test.case("every difference between the two documents, in the order the module promises")
+    test.assert_eq_str(dlines(cs),
+                       "the API version went from 1.0.0 to 1.1.0 // removed the server https://old.example // added the server https://new.example // removed get /gone // added post /new // renamed get /pets: listPets became getPets // deprecated get /pets // added the optional parameter X-Trace2 // made the parameter limit required // changed the schema of the parameter limit // added the optional parameter page // added the required parameter token // removed the parameter X-Trace // made the request body required // added the media type application/json // added the media type application/* // removed the media type application/json // added the response 404 // added a security requirement // changed the schema at /components/schemas/Pet // changed the schema at /components/schemas/Fresh // changed the schema at /components/schemas/Gone")
+
+    test.case("where each of them is, as a pointer into the new document")
+    test.assert_eq_str(dpointers(cs),
+                       "/info/version //  // /servers //  // /paths/~1new/post // /paths/~1pets/get/operationId // /paths/~1pets/get // /paths/~1pets/get/parameters // /paths/~1pets/get/parameters // /paths/~1pets/get/parameters // /paths/~1pets/get/parameters // /paths/~1pets/get/parameters //  // /paths/~1pets/get/requestBody // /paths/~1pets/get // /paths/~1pets/get //  // /paths/~1pets/get/responses/404 // /paths/~1pets/get/security // /components/schemas/Pet // /components/schemas/Fresh // /components/schemas/Gone")
+
+    test.case("which of them break a caller, and which break an implementer")
+    test.assert_eq_str(dmarks(cs, OapiForClients),
+                       "safe // BREAKS // safe // BREAKS // safe // BREAKS // safe // safe // BREAKS // BREAKS // safe // BREAKS // safe // BREAKS // safe // safe // BREAKS // safe // BREAKS // BREAKS // BREAKS // BREAKS")
+    test.assert_eq_str(dmarks(cs, OapiForServers),
+                       "safe // BREAKS // safe // BREAKS // safe // BREAKS // safe // safe // safe // BREAKS // safe // safe // safe // safe // safe // safe // BREAKS // BREAKS // safe // BREAKS // BREAKS // BREAKS")
+
+    test.case("the shared parameters of a path item are part of an operation's own list, which is how X-Trace and X-Trace2 are seen at all")
+    test.assert(list.contains(list.map(cs, c => oapidiff.change_text(c)),
+                              "added the optional parameter X-Trace2"))
+    test.assert(list.contains(list.map(cs, c => oapidiff.change_text(c)),
+                              "removed the parameter X-Trace"))
+
+    test.case("a document against itself has nothing to say")
+    test.assert(list.len(oapidiff.diff(diff_before(), diff_before())) == 0)
+    test.assert(oapidiff.is_compatible(diff_before(), diff_before(), OapiForClients))
+    test.assert(oapidiff.suggested_bump([], OapiForClients) == "patch")
+
+    test.case("and the two documents are not compatible for either side")
+    test.assert(not oapidiff.is_compatible(diff_before(), diff_after(), OapiForClients))
+    test.assert(not oapidiff.is_compatible(diff_before(), diff_after(), OapiForServers))
+    test.assert(oapidiff.suggested_bump(cs, OapiForClients) == "major")
+    test.assert(oapidiff.suggested_bump(cs, OapiForServers) == "major")
+
+    test.case("the changes as JSON a tool can read, saying the same things")
+    let objs = json.to_list(oapidiff.changes_json(cs, OapiForClients)) ?? []
+    test.assert_eq_str(drewritten_texts(objs), dlines(cs))
+    test.assert_eq_str(drewritten_marks(objs), dmarks(cs, OapiForClients))
+    test.assert((json.len(oapidiff.changes_json([], OapiForClients)) ?? -1) == 0)
+
+@test
+fn test_every_change_has_a_line_a_pointer_and_a_side_it_breaks() [io]
+    let table = [OapiOpAdded("/new", "post"),
+                 OapiOpRemoved("/gone", "get"),
+                 OapiOpDeprecated("/pets", "get"),
+                 OapiOpIdChanged("/pets", "get", "listPets", "getPets"),
+                 OapiParamAdded("/pets", "get", "token", true),
+                 OapiParamAdded("/pets", "get", "page", false),
+                 OapiParamRemoved("/pets", "get", "sort"),
+                 OapiParamRequiredChanged("/pets", "get", "limit", true),
+                 OapiParamRequiredChanged("/pets", "get", "limit", false),
+                 OapiParamSchemaChanged("/pets", "get", "limit", json.null(), json.null()),
+                 OapiBodyChanged("/pets", "get", false, true),
+                 OapiBodyChanged("/pets", "get", true, false),
+                 OapiMediaTypeChanged("/pets", "get", "application/json", true),
+                 OapiMediaTypeChanged("/pets", "get", "application/json", false),
+                 OapiResponseChanged("/pets", "get", "404", true),
+                 OapiResponseChanged("/pets", "get", "200", false),
+                 OapiSchemaChanged("/components/schemas/Pet", json.null(), json.null()),
+                 OapiSecurityChanged("/pets", "get", true),
+                 OapiSecurityChanged("/pets", "get", false),
+                 OapiServerChanged("https://new.example", true),
+                 OapiServerChanged("https://old.example", false),
+                 OapiVersionChanged("1.0.0", "1.1.0")]
+
+    test.case("every variant's one-line report")
+    test.assert_eq_str(dlines(table),
+                       "added post /new // removed get /gone // deprecated get /pets // renamed get /pets: listPets became getPets // added the required parameter token // added the optional parameter page // removed the parameter sort // made the parameter limit required // made the parameter limit optional // changed the schema of the parameter limit // made the request body required // made the request body optional or removed it // added the media type application/json // removed the media type application/json // added the response 404 // removed the response 200 // changed the schema at /components/schemas/Pet // added a security requirement // removed a security requirement // added the server https://new.example // removed the server https://old.example // the API version went from 1.0.0 to 1.1.0")
+
+    test.case("and where it is — an empty pointer for a change with no place in the new document")
+    test.assert_eq_str(dpointers(table),
+                       "/paths/~1new/post //  // /paths/~1pets/get // /paths/~1pets/get/operationId // /paths/~1pets/get/parameters // /paths/~1pets/get/parameters //  // /paths/~1pets/get/parameters // /paths/~1pets/get/parameters // /paths/~1pets/get/parameters // /paths/~1pets/get/requestBody // /paths/~1pets/get/requestBody // /paths/~1pets/get //  // /paths/~1pets/get/responses/404 //  // /components/schemas/Pet // /paths/~1pets/get/security //  // /servers //  // /info/version")
+
+    test.case("an operation that is gone breaks everybody, and one that is new breaks nobody")
+    test.assert(oapidiff.is_breaking(OapiOpRemoved("/gone", "get"), OapiForClients))
+    test.assert(oapidiff.is_breaking(OapiOpRemoved("/gone", "get"), OapiForServers))
+    test.assert(not oapidiff.is_breaking(OapiOpAdded("/new", "post"), OapiForClients))
+    test.assert(not oapidiff.is_breaking(OapiOpAdded("/new", "post"), OapiForServers))
+    test.assert(not oapidiff.is_breaking(OapiOpDeprecated("/pets", "get"), OapiForClients))
+    test.assert(oapidiff.is_breaking(OapiOpIdChanged("/pets", "get", "a", "b"), OapiForClients))
+    test.assert(not oapidiff.is_breaking(OapiVersionChanged("1.0.0", "1.1.0"), OapiForServers))
+
+    test.case("a required request parameter breaks the callers and not the implementers")
+    test.assert(oapidiff.is_breaking(OapiParamAdded("/pets", "get", "token", true), OapiForClients))
+    test.assert(not oapidiff.is_breaking(OapiParamAdded("/pets", "get", "token", true), OapiForServers))
+    test.assert(not oapidiff.is_breaking(OapiParamAdded("/pets", "get", "page", false), OapiForClients))
+    test.assert(oapidiff.is_breaking(OapiParamRequiredChanged("/pets", "get", "limit", true), OapiForClients))
+    test.assert(not oapidiff.is_breaking(OapiParamRequiredChanged("/pets", "get", "limit", true), OapiForServers))
+    test.assert(not oapidiff.is_breaking(OapiParamRequiredChanged("/pets", "get", "limit", false), OapiForClients))
+    test.assert(not oapidiff.is_breaking(OapiParamRemoved("/pets", "get", "sort"), OapiForClients))
+    test.assert(oapidiff.is_breaking(OapiParamSchemaChanged("/pets", "get", "limit", json.null(), json.null()),
+                                     OapiForServers))
+    test.assert(oapidiff.is_breaking(OapiSchemaChanged("/components/schemas/Pet", json.null(), json.null()),
+                                     OapiForClients))
+
+    test.case("a required request body breaks the callers, and a body that stops being required does not")
+    test.assert(oapidiff.is_breaking(OapiBodyChanged("/pets", "get", false, true), OapiForClients))
+    test.assert(not oapidiff.is_breaking(OapiBodyChanged("/pets", "get", false, true), OapiForServers))
+    test.assert(not oapidiff.is_breaking(OapiBodyChanged("/pets", "get", true, false), OapiForClients))
+
+    test.case("a media type removed breaks everybody; one added breaks nobody")
+    test.assert(oapidiff.is_breaking(OapiMediaTypeChanged("/pets", "get", "x", false), OapiForClients))
+    test.assert(oapidiff.is_breaking(OapiMediaTypeChanged("/pets", "get", "x", false), OapiForServers))
+    test.assert(not oapidiff.is_breaking(OapiMediaTypeChanged("/pets", "get", "x", true), OapiForClients))
+
+    test.case("a response removed is the callers' problem and one added is the implementers'")
+    test.assert(oapidiff.is_breaking(OapiResponseChanged("/pets", "get", "200", false), OapiForClients))
+    test.assert(not oapidiff.is_breaking(OapiResponseChanged("/pets", "get", "200", false), OapiForServers))
+    test.assert(not oapidiff.is_breaking(OapiResponseChanged("/pets", "get", "404", true), OapiForClients))
+    test.assert(oapidiff.is_breaking(OapiResponseChanged("/pets", "get", "404", true), OapiForServers))
+
+    test.case("a security requirement added breaks the callers, and one removed does not")
+    test.assert(oapidiff.is_breaking(OapiSecurityChanged("/pets", "get", true), OapiForClients))
+    test.assert(not oapidiff.is_breaking(OapiSecurityChanged("/pets", "get", true), OapiForServers))
+    test.assert(not oapidiff.is_breaking(OapiSecurityChanged("/pets", "get", false), OapiForClients))
+
+    test.case("a server that stops being offered breaks everybody")
+    test.assert(oapidiff.is_breaking(OapiServerChanged("https://old.example", false), OapiForClients))
+    test.assert(oapidiff.is_breaking(OapiServerChanged("https://old.example", false), OapiForServers))
+    test.assert(not oapidiff.is_breaking(OapiServerChanged("https://new.example", true), OapiForClients))
+
+    test.case("only the breaking ones, which is what a release gate reads")
+    let some = [OapiOpAdded("/new", "post"), OapiOpRemoved("/gone", "get"),
+                OapiParamAdded("/pets", "get", "page", false),
+                OapiResponseChanged("/pets", "get", "404", true)]
+    test.assert_eq_str(dlines(oapidiff.breaking(some, OapiForClients)), "removed get /gone")
+    test.assert_eq_str(dlines(oapidiff.breaking(some, OapiForServers)),
+                       "removed get /gone // added the response 404")
+    test.assert(list.len(oapidiff.breaking([], OapiForClients)) == 0)
+
+    test.case("and the bump the same reading implies")
+    test.assert(oapidiff.suggested_bump([OapiVersionChanged("1.0.0", "1.1.0")], OapiForClients) == "patch")
+    test.assert(oapidiff.suggested_bump([OapiOpAdded("/new", "post")], OapiForClients) == "minor")
+    test.assert(oapidiff.suggested_bump([OapiParamAdded("/pets", "get", "page", false)],
+                                        OapiForClients) == "minor")
+    test.assert(oapidiff.suggested_bump([OapiMediaTypeChanged("/pets", "get", "x", true)],
+                                        OapiForClients) == "minor")
+    test.assert(oapidiff.suggested_bump([OapiServerChanged("https://new.example", true)],
+                                        OapiForClients) == "minor")
+    test.assert(oapidiff.suggested_bump([OapiResponseChanged("/pets", "get", "404", true)],
+                                        OapiForClients) == "minor")
+    test.assert(oapidiff.suggested_bump([OapiResponseChanged("/pets", "get", "404", true)],
+                                        OapiForServers) == "major")
+    test.assert(oapidiff.suggested_bump([OapiMediaTypeChanged("/pets", "get", "x", false)],
+                                        OapiForServers) == "major")
+
+    test.case("and the one comparison the whole module rests on")
+    test.assert(oapidiff.schema_eq(obj([("type", sv("string"))]), obj([("type", sv("string"))])))
+    test.assert(not oapidiff.schema_eq(obj([("type", sv("string"))]), obj([("type", sv("number"))])))
+    test.assert(oapidiff.schema_eq(json.null(), json.null()))
+
+@test
+fn test_an_operation_that_loses_a_status_loses_a_security_requirement() [io]
+    var before = oapidoc.document("Tiny", "1.0.0")
+    before = oapidoc.with_path(before, oapidoc.path_item("/t",
+                                                         dop(OapiGet, "op", [], None,
+                                                             [oapidoc.response("200", "ok")],
+                                                             false,
+                                                             [OapiSecurityReq { schemes: [("k", [])] }],
+                                                             true)))
+    var after = oapidoc.document("Tiny", "1.0.0")
+    after = oapidoc.with_path(after, oapidoc.path_item("/t",
+                                                       dop(OapiGet, "op", [], None,
+                                                           [oapidoc.response("201", "made")],
+                                                           false, [], false)))
+    let cs = oapidiff.diff(before, after)
+
+    test.case("a status the new document no longer writes is a response removed, and one it starts writing breaks the implementers, so both sides break")
+    test.assert_eq_str(dlines(cs),
+                       "added the response 201 // removed the response 200 // removed a security requirement")
+    test.assert(not oapidiff.is_compatible(before, after, OapiForClients))
+    test.assert(not oapidiff.is_compatible(before, after, OapiForServers))
+    test.assert(oapidiff.suggested_bump(cs, OapiForClients) == "major")
+    test.assert(oapidiff.suggested_bump(cs, OapiForServers) == "major")
+
+// ── Pointers, refusals, and the members a document may leave out ─────
+
+// The refusals as one line, so a failure names the one that differs.
+fn messages(errs: [oapidoc.OapiError]) -> Str
+    let out: [Str] = list.map(errs, e => e.message())
+    list.join(out, " // ")
+
+// A document whose components exercise every step of a JSON Pointer: a
+// member, an element of an array, an index past the end, a name where an
+// index belongs, a walk through a scalar, a chain that leaves the
+// document and a chain that returns to itself.
+fn pointer_doc() -> oapidoc.OapiDoc
+    var d = oapidoc.document("Pointers", "3.1.0")
+    d = oapidoc.with_component_schema(d, "Pair", obj([("anyOf", arr([obj([("type", sv("string"))])]))]))
+    d = oapidoc.with_component_schema(d, "Text", sv("a string"))
+    d = oapidoc.with_component_schema(d, "IntoArray", ref("#/components/schemas/Pair/anyOf/0"))
+    d = oapidoc.with_component_schema(d, "PastEnd", ref("#/components/schemas/Pair/anyOf/7"))
+    d = oapidoc.with_component_schema(d, "NotAnIndex", ref("#/components/schemas/Pair/anyOf/x"))
+    d = oapidoc.with_component_schema(d, "ThroughScalar", ref("#/components/schemas/Text/inner"))
+    d = oapidoc.with_component_schema(d, "Elsewhere", ref("https://other.example/doc.yaml#/x"))
+    d = oapidoc.with_component_schema(d, "SelfLoop", ref("#/components/schemas/SelfLoop"))
+    d = oapidoc.with_component_schema(d, "Listy", obj([("allOf", arr([ref("https://a.example/one"),
+                                                                      ref("#/components/schemas/Text")]))]))
+    d
+
+@test
+fn test_a_pointer_into_an_array_is_a_place_and_a_cycle_answers_none() [io]
+    let d = pointer_doc()
+
+    test.case("an index past the end, a name where an index belongs and a walk through a scalar are the three that name nothing")
+    test.assert_eq_str(list.join(oapidoc.dangling_refs(d), " // "),
+                       "#/components/schemas/Pair/anyOf/7 // #/components/schemas/Pair/anyOf/x // #/components/schemas/Text/inner")
+
+    test.case("an index into an array names a place, and the chain through the component reaches the element")
+    match oapidoc.resolve_local(d, "#/components/schemas/IntoArray")
+        Some(schema) => test.assert((json.get_str(schema, "type") ?? "") == "string")
+        None         => test.assert(false)
+
+    test.case("a cycle, a chain that leaves the document and a URI that is not a pointer all answer None")
+    test.assert(oapidoc.resolve_local(d, "#/components/schemas/SelfLoop") == None)
+    test.assert(oapidoc.resolve_local(d, "#/components/schemas/Elsewhere") == None)
+    test.assert(oapidoc.resolve_local(d, "other.yaml#/x") == None)
+    test.assert(oapidoc.resolve_local(d, "#/components/schemas/Text") != None)
+
+    test.case("the references that name another document are named once each, wherever in the document they are written")
+    test.assert_eq_str(list.join(oapidoc.external_refs(d), " // "),
+                       "https://other.example/doc.yaml#/x // https://a.example/one")
+
+    test.case("check names every dangling pointer and then the cycle, rather than stopping at the first")
+    let errs = oapidoc.check(d)
+    test.assert_eq_str("n=${list.len(errs)} " + messages(errs[0:2]),
+                       "n=4 nothing is at #/components/schemas/Pair/anyOf/7 // nothing is at #/components/schemas/Pair/anyOf/x")
+    test.assert_eq_str(messages(errs[2:4]),
+                       "nothing is at #/components/schemas/Text/inner // the reference chain through #/components/schemas/SelfLoop returns to itself")
+
+@test
+fn test_every_refusal_has_a_line_that_names_where_it_is() [io]
+    test.case("a missing member, a member of the wrong kind, and a version this package does not read")
+    test.assert_eq_str(messages([OapiMissingField("/info", "title"),
+                                 OapiWrongKind("/info", "object", "a number"),
+                                 OapiUnsupportedVersion("3.0.3")]),
+                       "missing title at /info // a number where a object belongs, at /info // OpenAPI 3.0.3 is not a version this package reads")
+
+    test.case("a reference nobody supplied, one that names nothing and one that returns to itself")
+    test.assert_eq_str(messages([OapiUnresolvedRef("#/components/schemas/X"),
+                                 OapiDanglingRef("#/components/schemas/Missing"),
+                                 OapiRefCycle("#/components/parameters/Loop")]),
+                       "the reference #/components/schemas/X was not supplied // nothing is at #/components/schemas/Missing // the reference chain through #/components/parameters/Loop returns to itself")
+
+    test.case("a path template that is not one, and one whose parameters disagree with it")
+    test.assert_eq_str(messages([OapiBadPathTemplate("/pets/{", 6),
+                                 OapiPathParamMismatch("/pets/{id}", "petId")]),
+                       "/pets/{ is not a path template, at byte 6 // /pets/{id} and the parameter petId disagree")
+
+    test.case("a repeated operation id, an undefined security scheme, and a schema that was refused")
+    test.assert_eq_str(messages([OapiDuplicateOperationId("listPets"),
+                                 OapiUnknownSecurityScheme("apiKey"),
+                                 OapiBadSchema("#/components/schemas/Pet", "no such keyword")]),
+                       "two operations share the id listPets // no security scheme is named apiKey // the schema at #/components/schemas/Pet was refused: no such keyword")
+
+    test.case("two operations that claim one id are a fault of the document, found by check")
+    var d = oapidoc.document("Twice", "1.0.0")
+    d = oapidoc.with_path(d, oapidoc.path_item("/a", oapidoc.operation(OapiGet, "dup",
+                                                                       oapidoc.response("200", "ok"))))
+    d = oapidoc.with_path(d, oapidoc.path_item("/b", oapidoc.operation(OapiGet, "dup",
+                                                                      oapidoc.response("200", "ok"))))
+    test.assert_eq_str(messages(oapidoc.check(d)), "two operations share the id dup")
+
+    test.case("a top-level security requirement naming a scheme nobody defined is a fault of the document")
+    match oapijson.from_json_lenient(obj([("openapi", sv("3.1.0")),
+                                          ("info", obj([("title", sv("T")), ("version", sv("1.0.0"))])),
+                                          ("paths", obj([])),
+                                          ("security", arr([obj([("nope", arr([]))])]))]))
+        Some((read, _errs)) => test.assert_eq_str(messages(oapidoc.check(read)),
+                                                  "no security scheme is named nope")
+        None                => test.assert(false)
+
+    test.case("and so is one an operation states for itself, because a requirement nobody can satisfy is one nobody passes")
+    var held = oapidoc.document("Own", "1.0.0")
+    var op = oapidoc.operation(OapiGet, "a", oapidoc.response("200", "ok"))
+    op = OapiOperation { method: op.method, operation_id: op.operation_id, summary: op.summary,
+                         description: op.description, tags: op.tags, parameters: op.parameters,
+                         request_body: op.request_body, responses: op.responses,
+                         security: [OapiSecurityReq { schemes: [("nope", [])] }],
+                         has_own_security: true, deprecated: op.deprecated }
+    held = oapidoc.with_path(held, oapidoc.path_item("/a", op))
+    test.assert_eq_str(messages(oapidoc.check(held)), "no security scheme is named nope")
+
+// The method a name reaches, as the name a document would spell.
+fn named_text(name: Str) -> Str
+    match oapidoc.method_named(name)
+        Some(m) => oapidoc.method_name(m)
+        None    => "none"
+
+// A parameter's name, where it is carried, whether it is required and its
+// declared type, which is what says whose parameter survived a merge.
+fn param_names(ps: [oapidoc.OapiParam]) -> Str
+    var out: [Str] = []
+    for p in ps
+        var mark = "optional"
+        if p.required
+            mark = "required"
+        var kind = ""
+        match p.schema
+            OapiSchemaInline(schema) =>
+                kind = json.get_str(schema, "type") ?? ""
+            _                        =>
+                kind = ""
+        out = list.push(out, "${p.name}:${oapidoc.param_in_name(p.location)}:${mark}:${kind}")
+    list.join(out, " ")
+
+@test
+fn test_the_method_names_go_both_ways_and_an_operation_overrides_a_shared_parameter() [io]
+    test.case("every method the specification names, as the document spells it and back")
+    test.assert_eq_str(list.join([oapidoc.method_name(OapiGet), oapidoc.method_name(OapiPut),
+                                  oapidoc.method_name(OapiPost), oapidoc.method_name(OapiDelete),
+                                  oapidoc.method_name(OapiOptions), oapidoc.method_name(OapiHead),
+                                  oapidoc.method_name(OapiPatch), oapidoc.method_name(OapiTrace)],
+                                  " "),
+                       "get put post delete options head patch trace")
+    test.assert_eq_str(list.join([named_text("GET"), named_text("Put"), named_text("post"),
+                                  named_text("DELETE"), named_text("options"), named_text("HEAD"),
+                                  named_text("patch"), named_text("TRACE"), named_text("brew")],
+                                  " "),
+                       "get put post delete options head patch trace none")
+
+    test.case("a parameter the path item and the operation both declare is the operation's, in the place the path item put it")
+    var d = oapidoc.document("Override", "1.0.0")
+    var item = oapidoc.path_item("/pets",
+                                 dop(OapiGet, "list",
+                                     [dpar("limit", OapiInQuery, true, "string"),
+                                      dpar("page", OapiInQuery, false, "integer")],
+                                     None, [oapidoc.response("200", "ok")],
+                                     false, [], false))
+    item = OapiPathItem { path_template: item.path_template, summary: item.summary,
+                          description: item.description,
+                          parameters: [dpar("limit", OapiInQuery, false, "integer"),
+                                       dpar("X-Trace", OapiInHeader, false, "string")],
+                          operations: item.operations }
+    d = oapidoc.with_path(d, item)
+    match oapidoc.find_operation(d, OapiGet, "/pets")
+        Some(op) =>
+            let merged = oapidoc.parameters_of(item, op)
+            test.assert_eq_str(param_names(merged),
+                               "limit:query:required:string X-Trace:header:optional:string page:query:optional:integer")
+        None     => test.assert(false)
+
+    test.case("and a parameter only one of the two declares is not doubled")
+    var shared = oapidoc.path_item("/pets",
+                                   dop(OapiGet, "list", [dpar("limit", OapiInQuery, true, "string")],
+                                       None, [oapidoc.response("200", "ok")], false, [], false))
+    shared = OapiPathItem { path_template: shared.path_template, summary: shared.summary,
+                            description: shared.description,
+                            parameters: [dpar("limit", OapiInQuery, false, "integer")],
+                            operations: shared.operations }
+    match oapidoc.find_operation(oapidoc.with_path(oapidoc.document("One", "1"), shared),
+                                 OapiGet, "/pets")
+        Some(op) => test.assert_eq_str("${list.len(oapidoc.parameters_of(shared, op))}", "1")
+        None     => test.assert(false)
+
+// A document whose parameters carry every style the serialisation table
+// names, a deprecated parameter, a parameter with no schema at all, and a
+// schema that is a reference to another document.
+fn param_styled(name: Str, style: oapidoc.OapiStyle, required: Bool, explode: Bool,
+                schema: oapidoc.OapiSchemaRef) -> oapidoc.OapiParam
+    OapiParam { name: name, location: OapiInQuery, description: "", required: required,
+                deprecated: false, style: style, explode: explode, schema: schema }
+
+fn styled_doc() -> oapidoc.OapiDoc
+    let array_schema = OapiSchemaInline(obj([("type", sv("array"))]))
+    var d = oapidoc.document("Styles", "1.0.0")
+    var op = oapidoc.operation(OapiGet, "listThings", oapidoc.response("200", "ok"))
+    op = OapiOperation { method: op.method, operation_id: op.operation_id, summary: op.summary,
+                         description: op.description, tags: op.tags,
+                         parameters: [param_styled("m", OapiStyleMatrix, false, false, array_schema),
+                                      param_styled("l", OapiStyleLabel, false, false, array_schema),
+                                      param_styled("s", OapiStyleSpaceDelimited, false, false, array_schema),
+                                      param_styled("p", OapiStylePipeDelimited, false, true, array_schema),
+                                      param_styled("f", OapiStyleForm, true, true, array_schema),
+                                      param_styled("bare", OapiStyleSimple, false, false, OapiSchemaAbsent),
+                                      param_styled("filter", OapiStyleDeepObject, false, false,
+                                                   OapiRefExternal("https://other.example/x.yaml#/A"))],
+                         request_body: op.request_body, responses: op.responses,
+                         security: op.security, has_own_security: op.has_own_security,
+                         deprecated: op.deprecated }
+    var item = oapidoc.path_item("/things", op)
+    item = OapiPathItem { path_template: item.path_template, summary: item.summary,
+                          description: item.description,
+                          parameters: [OapiParam { name: "gone", location: OapiInQuery,
+                                                   description: "", required: false,
+                                                   deprecated: true, style: OapiStyleSimple,
+                                                   explode: false,
+                                                   schema: array_schema }],
+                          operations: item.operations }
+    d = oapidoc.with_path(d, item)
+    d
+
+// A parameter's style and explode flag, which is what a document says and
+// a reader must give back.
+fn styles_of(ps: [oapidoc.OapiParam]) -> Str
+    var out: [Str] = []
+    for p in ps
+        var mark = "false"
+        if p.explode
+            mark = "true"
+        out = list.push(out, "${style_text(p.style)}:${mark}")
+    list.join(out, " ")
+
+// The style's own name, spelled the way a document spells it.
+fn style_text(s: oapidoc.OapiStyle) -> Str
+    match s
+        OapiStyleMatrix         => "matrix"
+        OapiStyleLabel          => "label"
+        OapiStyleForm           => "form"
+        OapiStyleSimple         => "simple"
+        OapiStyleSpaceDelimited => "spaceDelimited"
+        OapiStylePipeDelimited  => "pipeDelimited"
+        OapiStyleDeepObject     => "deepObject"
+
+fn has(text: Str, frag: Str) -> Str
+    if str.index(text, frag) != None
+        "yes"
+    else
+        "no"
+
+@test
+fn test_a_rendered_document_carries_the_members_the_specification_leaves_optional() [io]
+    let rendered = oapijson.to_json_text(styled_doc())
+
+    test.case("every style is written by its own name, and a deprecated parameter says so")
+    var out: [Str] = []
+    out = list.push(out, "matrix=" + has(rendered, "matrix"))
+    out = list.push(out, "label=" + has(rendered, "label"))
+    out = list.push(out, "space=" + has(rendered, "spaceDelimited"))
+    out = list.push(out, "pipe=" + has(rendered, "pipeDelimited"))
+    out = list.push(out, "deep=" + has(rendered, "deepObject"))
+    out = list.push(out, "simple=" + has(rendered, "simple"))
+    out = list.push(out, "dep=" + has(rendered, "deprecated"))
+    out = list.push(out, "explode=" + has(rendered, "explode"))
+    test.assert_eq_str(list.join(out, " "),
+                       "matrix=yes label=yes space=yes pipe=yes deep=yes simple=yes dep=yes explode=yes")
+
+    test.case("a schema that is a reference to another document is written as the reference it is")
+    test.assert(str.index(rendered, "https://other.example/x.yaml#/A") != None)
+
+    test.case("and reading it back gives every style, every explode flag and the reference, unchanged")
+    match oapijson.from_json_text(rendered)
+        Ok(back) =>
+            match oapidoc.find_operation(back, OapiGet, "/things")
+                Some(read) =>
+                    test.assert_eq_str(styles_of(read.parameters),
+                                       "matrix:false label:false spaceDelimited:false pipeDelimited:true form:true simple:false deepObject:false")
+                    match list.last(read.parameters)
+                        Some(last) =>
+                            match last.schema
+                                OapiRefExternal(uri) => test.assert(uri == "https://other.example/x.yaml#/A")
+                                _                    => test.assert(false)
+                        None       => test.assert(false)
+                    match list.nth(read.parameters, 5)
+                        Some(bare) =>
+                            match bare.schema
+                                OapiSchemaAbsent => test.assert(true)
+                                _                => test.assert(false)
+                        None       => test.assert(false)
+                None       => test.assert(false)
+        Err(_)   => test.assert(false)
+
+@test
+fn test_a_schema_position_of_json_is_read_by_the_spelling_it_carries() [io]
+    test.case("a URI is another document, a `#` is this one, and an empty object is no schema at all")
+    let external = oapijson.schema_ref_of(ref("https://other.example/x#/A"))
+    let local = oapijson.schema_ref_of(ref("#/components/schemas/Pet"))
+    let absent = oapijson.schema_ref_of(obj([]))
+    let inline = oapijson.schema_ref_of(json.null())
+    var out: [Str] = []
+    match external
+        OapiRefExternal(uri) =>
+            out = list.push(out, "external:" + uri)
+        _                    =>
+            out = list.push(out, "external:?")
+    match local
+        OapiRefLocal(pointer) =>
+            out = list.push(out, "local:" + pointer)
+        _                     =>
+            out = list.push(out, "local:?")
+    match absent
+        OapiSchemaAbsent =>
+            out = list.push(out, "absent")
+        _                =>
+            out = list.push(out, "absent:?")
+    match inline
+        OapiSchemaInline(_) =>
+            out = list.push(out, "inline")
+        _                   =>
+            out = list.push(out, "inline:?")
+    test.assert_eq_str(list.join(out, " "),
+                       "external:https://other.example/x#/A local:#/components/schemas/Pet absent inline")
+
+// ── A parameter's schema, and the one a path shares ─────────────────
+
+// A parameter in a named location with rules of its own.
+fn cparam(name: Str, where_: oapidoc.OapiParamIn, style: oapidoc.OapiStyle, explode: Bool,
+          schema: JsonValueH) -> oapidoc.OapiParam
+    val_param(name, where_, false, style, explode, OapiSchemaInline(schema))
+
+// A GET at one path, declaring exactly these parameters and nothing
+// else.
+fn cdoc(template: Str, params: [oapidoc.OapiParam]) -> oapidoc.OapiDoc
+    oapidoc.with_path(oapidoc.document("Ruled", "1.0.0"),
+                      oapidoc.path_item(template,
+                                        dop(OapiGet, "list", params, None,
+                                            [oapidoc.response("200", "ok")], false, [], false)))
+
+// A path item with parameters of its own, in front of the operation
+// that inherits them.
+fn cshared(template: Str, params: [oapidoc.OapiParam],
+           op: oapidoc.OapiOperation) -> oapidoc.OapiPathItem
+    let item = oapidoc.path_item(template, op)
+    OapiPathItem { path_template: item.path_template, summary: item.summary,
+                   description: item.description, parameters: params,
+                   operations: item.operations }
+
+@test
+fn test_a_parameters_schema_is_compiled_where_the_document_writes_it() [io]
+    // A parameter's schema is written inside an ARRAY — `parameters` is
+    // one — and a walk that reads a value's KEYS never enters one: an
+    // array has none.  Every schema a parameter declared was therefore
+    // missing from the compiled set, so a `minimum`, an `enum` or a
+    // nested `required` was checked by nobody; only the declared TYPE
+    // was, by `decode_param`, and that is one rule out of many.  The
+    // same walk answers `has_annotation_formats`, so a document whose
+    // only `format` was a parameter's was reported as using none.
+    let limit = cparam("limit", OapiInQuery, OapiStyleForm, true,
+                       obj([("type", sv("integer")), ("minimum", json.int(1))]))
+    let colour = cparam("colour", OapiInQuery, OapiStyleForm, true,
+                        obj([("type", sv("string")), ("enum", arr([sv("red")]))]))
+    let d = cdoc("/pets", [limit, colour])
+    match oapivalid.compile(d, schcompile.registry())
+        Err(e) => test.assert(e.message() == "")
+        Ok(c)  =>
+            test.case("a value below the minimum its parameter declares is refused, and the rule is named where it is written")
+            let low = oapivalid.validate_request(c, "get", "/pets?limit=0", [], json.null())
+            test.assert(only_text(low)
+                        == "query limit: 0 is less than the minimum of 1 (/paths/~1pets/get/parameters/0/schema/minimum)")
+            test.assert(locations_resolve(c.root, low))
+
+            test.case("a value outside the enumerated ones is refused the same way")
+            test.assert(only_text(oapivalid.validate_request(c, "get", "/pets?colour=blue",
+                                                             [], json.null()))
+                        == "query colour: \"blue\" is not one of [\"red\"] (/paths/~1pets/get/parameters/1/schema/enum)")
+
+            test.case("and a request the rules allow earns nothing")
+            test.assert(list.len(oapivalid.validate_request(c, "get", "/pets?limit=3&colour=red",
+                                                            [], json.null())) == 0)
+
+    test.case("a `format` inside a parameter is a format the document uses, however deeply the schema hides it")
+    let flat = cdoc("/a", [cparam("id", OapiInQuery, OapiStyleForm, true,
+                                  obj([("type", sv("string")), ("format", sv("uuid"))]))])
+    let nested = cdoc("/b", [cparam("thing", OapiInQuery, OapiStyleForm, true,
+                                    obj([("type", sv("object")),
+                                         ("properties", obj([("at", obj([("type", sv("string")),
+                                                                          ("format", sv("date-time"))]))]))]))])
+    let under_array = cdoc("/c", [cparam("pick", OapiInQuery, OapiStyleForm, true,
+                                        obj([("anyOf", arr([obj([("format", sv("uuid"))])]))]))])
+    var out: [Str] = []
+    for one in [flat, nested, under_array]
+        match oapivalid.compile(one, schcompile.registry())
+            Ok(compiled) =>
+                out = list.push(out, "${compiled.has_annotation_formats}")
+            Err(e)       =>
+                out = list.push(out, "err " + e.message())
+    test.assert_eq_str(list.join(out, " "), "true true true")
+
+    test.case("and a component whose name is not all URI characters still compiles, with a local reference filed under its target and one to another document filed under itself")
+    var named = oapidoc.document("Named", "1.0.0")
+    named = oapidoc.with_component_schema(named, "Café", obj([("type", sv("string"))]))
+    named = oapidoc.with_component_schema(named, "Draft (2)", obj([("type", sv("string"))]))
+    named = oapidoc.with_component_schema(named, "Ref", ref("#/components/schemas/Café"))
+    named = oapidoc.with_component_schema(named, "Away",
+                                          ref("https://other.example/x.yaml#/Away"))
+    match oapivalid.compile(named, schcompile.registry())
+        Ok(compiled) => test.assert(compiled.schema_count == 3)
+        Err(e)       => test.assert(e.message() == "")
+
+@test
+fn test_a_parameter_declared_once_for_the_whole_path_names_its_own_place() [io]
+    // `parameters_of` merges a path item's parameters with an
+    // operation's, so a parameter written once for every method under a
+    // path is validated for presence either way.  Where it was WRITTEN
+    // is a second question, and a lookup that searched only the
+    // operation's own array answered `""` for every shared one: no
+    // schema, no rule checked, and a failure whose `schema_location`
+    // named nothing at all — the one thing that field exists to avoid.
+    let limit = cparam("limit", OapiInQuery, OapiStyleForm, true,
+                       obj([("type", sv("integer")), ("minimum", json.int(1))]))
+    let trace = val_param("X-Trace", OapiInHeader, true, OapiStyleSimple, false,
+                          OapiSchemaInline(str_json()))
+    let d = oapidoc.with_path(oapidoc.document("Shared", "1.0.0"),
+                              cshared("/pets", [limit, trace],
+                                      dop(OapiGet, "list", [], None,
+                                          [oapidoc.response("200", "ok")], false, [], false)))
+    match oapivalid.compile(d, schcompile.registry())
+        Err(e) => test.assert(e.message() == "")
+        Ok(c)  =>
+            test.case("a shared parameter's rules are checked, and the failure names the path item")
+            let low = oapivalid.validate_request(c, "get", "/pets?limit=0",
+                                                 [("X-Trace", "abc")], json.null())
+            test.assert(only_text(low)
+                        == "query limit: 0 is less than the minimum of 1 (/paths/~1pets/parameters/0/schema/minimum)")
+            test.assert(locations_resolve(c.root, low))
+
+            test.case("a shared parameter the request leaves out says so, and names where it was declared")
+            test.assert(only_text(oapivalid.validate_request(c, "get", "/pets?limit=3", [], json.null()))
+                        == "header X-Trace: required and not in the request (/paths/~1pets/parameters/1/schema)")
+            test.assert(list.len(oapivalid.validate_request(c, "get", "/pets?limit=3",
+                                                            [("X-Trace", "abc")], json.null())) == 0)
+
+    test.case("and a parameter the operation declares itself is the operation's, in the operation's place")
+    let own = cparam("limit", OapiInQuery, OapiStyleForm, true,
+                     obj([("type", sv("integer")), ("minimum", json.int(5))]))
+    let both = oapidoc.with_path(oapidoc.document("Both", "1.0.0"),
+                                 cshared("/pets", [limit],
+                                         dop(OapiGet, "list", [own], None,
+                                             [oapidoc.response("200", "ok")], false, [], false)))
+    match oapivalid.compile(both, schcompile.registry())
+        Ok(c)  => test.assert(only_text(oapivalid.validate_request(c, "get", "/pets?limit=3",
+                                                                   [], json.null()))
+                              == "query limit: 3 is less than the minimum of 5 (/paths/~1pets/get/parameters/0/schema/minimum)")
+        Err(e) => test.assert(e.message() == "")
+
+@test
+fn test_a_request_body_the_new_document_drops_is_a_change_like_any_other() [io]
+    // Both halves of the body comparison: a body the document gains and
+    // a body it loses.  Only the second was ever measured against a
+    // pair of documents, and it is the one a client breaks on.
+    let with_body = oapidoc.with_path(oapidoc.document("Body", "1.0.0"),
+                                      oapidoc.path_item("/things",
+                                                        dop(OapiPost, "make", [], Some(dbody(true)),
+                                                            [oapidoc.response("201", "made")],
+                                                            false, [], false)))
+    let without = oapidoc.with_path(oapidoc.document("Body", "1.0.1"),
+                                    oapidoc.path_item("/things",
+                                                      dop(OapiPost, "make", [], None,
+                                                          [oapidoc.response("201", "made")],
+                                                          false, [], false)))
+    test.assert_eq_str(dlines(oapidiff.diff(with_body, without)),
+                       "the API version went from 1.0.0 to 1.0.1 // made the request body optional or removed it // removed the media type application/json")
+
+@test
+fn test_a_parameter_written_as_a_ref_is_read_into_the_place_it_is_used() [io]
+    // `components.parameters` is the reason the specification has a
+    // JSON Pointer at all: a parameter is declared once and referred to
+    // from every operation that takes it.  Reading resolves it, so what
+    // a reader holds is the parameter itself — which is what makes it
+    // validated like any other rather than quietly skipped, and what
+    // makes a failure name the operation rather than the component.
+    let source = obj([("openapi", sv("3.1.0")),
+                      ("info", obj([("title", sv("Refs")), ("version", sv("1.0.0"))])),
+                      ("paths", obj([("/pets", obj([("get", obj([
+                          ("operationId", sv("listPets")),
+                          ("parameters", arr([ref("#/components/parameters/Limit")])),
+                          ("responses", obj([("200", obj([("description", sv("ok"))]))]))]))]))])),
+                      ("components", obj([("parameters", obj([("Limit", obj([
+                          ("name", sv("limit")),
+                          ("in", sv("query")),
+                          ("schema", obj([("type", sv("integer")), ("minimum", json.int(1))]))]))]))]))])
+    match oapijson.from_json_lenient(source)
+        Some((doc, errs)) =>
+            test.case("the document reads with no complaint, and no `\$ref` is left in it")
+            test.assert_eq_str("n=${list.len(errs)} ref=${has(oapijson.to_json_text(doc), "\$ref")}",
+                               "n=0 ref=no")
+
+            test.case("so a value that breaks the referenced schema is a failure at the operation that refers to it")
+            match oapivalid.compile(doc, schcompile.registry())
+                Err(e) => test.assert(e.message() == "")
+                Ok(c)  =>
+                    test.assert_eq_str(only_text(oapivalid.validate_request(c, "get", "/pets?limit=0",
+                                                                            [], json.null())),
+                                       "query limit: 0 is less than the minimum of 1 (/paths/~1pets/get/parameters/0/schema/minimum)")
+
+        None              => test.assert(false)
+// ── The routes a document cannot hold ────────────────────────────────
+
+// The response a document writes when it has nothing to say.
+fn ok_response() -> oapidoc.OapiResponse
+    oapidoc.response("200", "the pet")
+
+// What a derivation problem says, as one line.
+fn problem_text(p: oapiroute.OapiRouteProblem) -> Str
+    match p
+        OapiRouteCatchAll(pattern, id)    => "catchall:${pattern}:${id}"
+        OapiRouteNoMeta(pattern, id)      => "nometa:${pattern}:${id}"
+        OapiRouteOddMethod(pattern, name) => "odd:${pattern}:${name}"
+        OapiRouteTemplateClash(t, a, b)   => "clash:${t}:${a}:${b}"
+
+fn problems_text(ps: [oapiroute.OapiRouteProblem]) -> Str
+    let out: [Str] = list.map(ps, p => problem_text(p))
+    list.join(out, " // ")
+
+// What a drift says, as one line.
+fn drift_text(d: oapiroute.OapiDrift) -> Str
+    match d
+        OapiDriftUndocumented(t, m)   => "undocumented:${t}:${m}"
+        OapiDriftUnreachable(t, m)    => "unreachable:${t}:${m}"
+        OapiDriftMethods(t, a, b)     => "methods:${t}:${a}:${b}"
+        OapiDriftParams(t, m, n)      => "params:${t}:${m}:${n}"
+        OapiDriftUnspellable(pattern) => "unspellable:${pattern}"
+
+fn drifts_text(ds: [oapiroute.OapiDrift]) -> Str
+    let out: [Str] = list.map(ds, d => drift_text(d))
+    list.join(out, " // ")
+
+// A table of routes, each a pattern, a method set and an id.
+fn tree_of(routes: [(Str, routepat.RouteMethodSet, Int)]) -> routetree.RouteTree
+    var t = routetree.tree(routepat.strict_policy())
+    for r in routes
+        match routetree.insert(t, r.0, r.1, r.2)
+            Ok(grown) =>
+                t = grown
+            Err(_)    => ()
+    t
+
+// A template or the fact that there is none.
+fn spelled(t: ?Str) -> Str
+    match t
+        Some(s) => "some:${s}"
+        None    => "none"
+
+// A parameter as name, where it is carried, whether it is required and
+// its declared type — which is what says which name became which
+// parameter.
+fn params_text(ps: [oapidoc.OapiParam]) -> Str
+    var out: [Str] = []
+    for p in ps
+        var mark = "optional"
+        if p.required
+            mark = "required"
+        var kind = ""
+        match p.schema
+            OapiSchemaInline(schema) =>
+                kind = json.get_str(schema, "type") ?? ""
+            _                        =>
+                kind = ""
+        out = list.push(out, "${p.name}:${oapidoc.param_in_name(p.location)}:${mark}:${kind}")
+    list.join(out, " ")
+
+fn inline_schema(t: Str) -> oapidoc.OapiSchemaRef
+    OapiSchemaInline(json.object([("type", json.string(t))]))
+
+// The meta for one route and method, with a schema for named
+// parameters and nothing else filled in.
+fn meta_schemas(id: Int, method: oapidoc.OapiMethod,
+                schemas: [(Str, oapidoc.OapiSchemaRef)]) -> oapiroute.OapiRouteMeta
+    let base = oapiroute.empty_meta(id, method)
+    OapiRouteMeta { route_id: base.route_id, method: base.method, operation_id: "op${id}",
+                    summary: "", description: "", tags: [], request_body: None,
+                    responses: base.responses, param_schemas: schemas,
+                    deprecated: false }
+
+@test
+fn test_a_pattern_that_is_not_one_has_no_template_and_two_that_agree_are_a_clash() [io]
+    test.case("a pattern the parser refuses has no OpenAPI spelling, which is different from a catch-all having none")
+    test.assert_eq_str("${spelled(oapiroute.path_template(""))} ${spelled(oapiroute.path_template("/a/:"))}",
+                       "none none")
+
+    test.case("two routes that produce one template are reported against the first route id, and only the first becomes a path")
+    let pair = oapiroute.path_items(tree_of([("/a/:x", routepat.methods_of([RouteGet]), 1),
+                                             ("/a/{x}", routepat.methods_of([RouteGet]), 2)]),
+                                             [])
+    test.assert_eq_str("${list.len(pair.0)} " + problems_text(pair.1),
+                       "1 nometa:/a/:x:1 // clash:/a/{x}:1:2")
+
+@test
+fn test_a_schema_is_a_path_parameters_where_the_template_names_it_and_a_query_parameters_where_it_does_not() [io]
+    let pair = oapiroute.path_items(tree_of([("/things/:id", routepat.methods_of([RouteGet]), 1)]),
+                                    [meta_schemas(1, OapiGet,
+                                                  [("id", inline_schema("string")),
+                                                   ("limit", inline_schema("integer"))])])
+    match list.first(pair.0)
+        Some(item) =>
+            match list.first(item.operations)
+                Some(op) => test.assert_eq_str(params_text(op.parameters),
+                                               "id:path:required:string limit:query:optional:integer")
+                None     => test.assert(false)
+        None       => test.assert(false)
+    test.assert_eq_str(problems_text(pair.1), "")
+
+@test
+fn test_a_method_openapi_does_not_name_is_reported_rather_than_dropped() [io]
+    // A WebDAV verb is a method a router answers and a Path Item Object
+    // has no member for, so there is nothing to derive — and saying so
+    // is better than a document that is quietly missing an endpoint.
+    let methods = routepat.with_method_name(routepat.methods_none(), "PROPFIND")
+    let pair = oapiroute.path_items(tree_of([("/dav", methods, 4)]), [])
+    let counts: [Str] = list.map(pair.0, item => "${list.len(item.operations)}")
+    test.assert_eq_str("${list.len(pair.0)} ops=${list.join(counts, ",")} " + problems_text(pair.1),
+                       "1 ops=0 odd:/dav:PROPFIND // nometa:/dav:4")
+
+@test
+fn test_drift_names_each_disagreement_in_both_directions() [io]
+    var d = oapidoc.document("Drift", "1.0.0")
+    // A path the document describes with a method the table does not
+    // answer, and a path parameter the template does not name.
+    var item = oapidoc.path_item("/a/{x}", oapidoc.operation(OapiGet, "a", ok_response()))
+    item = OapiPathItem { path_template: item.path_template, summary: item.summary,
+                          description: item.description,
+                          parameters: [oapidoc.parameter("y", OapiInPath, OapiSchemaAbsent)],
+                          operations: item.operations }
+    d = oapidoc.with_path(d, item)
+    d = oapidoc.with_path(d, oapidoc.path_item("/mixed",
+                                               oapidoc.operation(OapiPost, "mixed", ok_response())))
+    // A path the table cannot reach at all.
+    d = oapidoc.with_path(d, oapidoc.path_item("/b", oapidoc.operation(OapiPost, "b", ok_response())))
+
+    let t = tree_of([("/a/:x", routepat.methods_of([RouteGet]), 1),
+                     ("/gone", routepat.methods_of([RouteGet]), 2),
+                     ("/mixed", routepat.methods_of([RouteGet]), 3),
+                     ("/files/*rest", routepat.methods_of([RouteGet]), 5)])
+
+    test.case("a path parameter either side names and the other does not, in both directions")
+    test.assert_eq_str(drifts_text(oapidrifts_only(oapiroute.drift(d, t), "params")),
+                       "params:/a/{x}:get:x // params:/a/{x}:get:y")
+
+    test.case("a route nobody documented, a method both have but disagree about, and a route OpenAPI cannot spell")
+    test.assert_eq_str(drifts_text(oapidrifts_only(oapiroute.drift(d, t), "undocumented")),
+                       "undocumented:/gone:get")
+    test.assert_eq_str(drifts_text(oapidrifts_only(oapiroute.drift(d, t), "methods")),
+                       "methods:/mixed:get:post")
+    test.assert_eq_str(drifts_text(oapidrifts_only(oapiroute.drift(d, t), "unspellable")),
+                       "unspellable:/files/*rest")
+
+    test.case("and a documented operation the table cannot reach is drift too, because it sends a client to a 404")
+    test.assert_eq_str(drifts_text(oapidrifts_only(oapiroute.drift(d, t), "unreachable")),
+                       "unreachable:/b:post")
+
+// The drifts of one kind, so a failure names one question.
+fn oapidrifts_only(ds: [oapiroute.OapiDrift], kind: Str) -> [oapiroute.OapiDrift]
+    var out: [oapiroute.OapiDrift] = []
+    for d in ds
+        var name = "other"
+        match d
+            OapiDriftUndocumented(_, _) =>
+                name = "undocumented"
+            OapiDriftUnreachable(_, _)  =>
+                name = "unreachable"
+            OapiDriftMethods(_, _, _)   =>
+                name = "methods"
+            OapiDriftParams(_, _, _)    =>
+                name = "params"
+            OapiDriftUnspellable(_)     =>
+                name = "unspellable"
+        if name == kind
+            out = list.push(out, d)
+    out
+
+@test
+fn test_a_document_becomes_a_table_and_the_templates_that_did_not_convert_are_named() [io]
+    var d = oapidoc.document("Back", "1.0.0")
+    d = oapidoc.with_path(d, oapidoc.path_item("",
+                                               oapidoc.operation(OapiGet, "empty", ok_response())))
+    d = oapidoc.with_path(d, oapidoc.path_item("/a/{x}",
+                                               oapidoc.operation(OapiGet, "a", ok_response())))
+    // A literal `:` is a legal path template and the same router pattern
+    // as the one above, so the tree refuses the second one.
+    d = oapidoc.with_path(d, oapidoc.path_item("/a/:x",
+                                               oapidoc.operation(OapiGet, "b", ok_response())))
+
+    let pair = oapiroute.to_routes(d, routepat.strict_policy())
+    test.case("the template with no pattern and the one the tree already answers are both returned, in document order")
+    // The joined list is a local, not interpolated in place: a `//` inside
+    // a string INSIDE a `${…}` hole makes `novo fmt` append a copy of the
+    // line's tail as a comment, again on every run — novo's
+    // `fmt/a-double-slash-in-a-string-inside-an-interpolation-hole-is-copied-into-a-comment`.
+    let listed = list.join(pair.1, " // ")
+    test.assert_eq_str("${routetree.route_count(pair.0)} ${listed}",
+                       "1  // /a/:x")
+
+    test.case("and the route that did convert answers the method the document gave it")
+    test.assert_eq_str(routepat.allow_header(routetree.methods_of(pair.0, 1)), "GET")
+
+@test
+fn test_a_documented_method_the_table_does_not_answer_is_drift_at_the_template_it_does() [io]
+    // Drift meets in the middle: a route nobody describes, and a
+    // described METHOD at a template the table answers with other
+    // methods.  The second is the quiet one — its path is reachable, so
+    // the request does not 404 — and it is the half a check that only
+    // compared whole paths would miss.
+    var d = oapidoc.document("Partial", "1.0.0")
+    var item = oapidoc.path_item("/partial", oapidoc.operation(OapiGet, "of", ok_response()))
+    item = oapidoc.with_operation(item, oapidoc.operation(OapiPost, "onto", ok_response()))
+    d = oapidoc.with_path(d, item)
+
+    let t = tree_of([("/partial", routepat.methods_of([RouteGet]), 1)])
+    test.assert_eq_str(drifts_text(oapidrifts_only(oapiroute.drift(d, t), "unreachable")),
+                       "unreachable:/partial:post")

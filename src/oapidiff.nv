@@ -1,8 +1,6 @@
 // oapidiff.nv — what changed between two documents, and whether it
 // breaks a client.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A DIFF OF THE DOCUMENTS IS NOT A DIFF OF THE FILES.  `git diff` on
 // two OpenAPI files reports a reordered `paths` object as a hundred
 // changed lines and a `required: true` added to a request body as one —
@@ -45,6 +43,8 @@
 // schemas carried, and `is_breaking` answers `true` for it: the safe
 // direction for a tool that gates a release, and a human overrules it.
 
+use std.json
+use std.list
 use oapidoc
 
 // Whether a change is being judged from a client's side or a server's.
@@ -119,6 +119,223 @@ pub enum OapiChange
     // somebody is about to regret.
     OapiVersionChanged(old_version: Str, new_version: Str)
 
+// The operations two documents have in common, sorted by path template
+// and then by method: the order `diff` reports in.
+fn ordered_keys(old_doc: oapidoc.OapiDoc, new_doc: oapidoc.OapiDoc) -> [(Str, Str)]
+    var pairs: [(Str, Str)] = []
+    for (t, op) in oapidoc.operations(old_doc)
+        let pair = (t, oapidoc.method_name(op.method))
+        if not list.contains(pairs, pair)
+            pairs = list.push(pairs, pair)
+    for (t, op) in oapidoc.operations(new_doc)
+        let pair = (t, oapidoc.method_name(op.method))
+        if not list.contains(pairs, pair)
+            pairs = list.push(pairs, pair)
+    list.sort_by(pairs, p => "${p.0} ${p.1}")
+    pairs
+
+// The path item a template is on, in either half of a document.
+fn item_of(doc: oapidoc.OapiDoc, path_template: Str) -> ?oapidoc.OapiPathItem
+    for item in list.concat(doc.paths, doc.webhooks)
+        if item.path_template == path_template
+            return Some(item)
+    // cov: skip — unreachable: `item_of` is asked for a template `operations` returned, and that walk reads `paths` and `webhooks` themselves; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+    None
+
+// An operation, by its path template and the document's own method
+// name.
+fn op_in(doc: oapidoc.OapiDoc, path_template: Str, method_name: Str) -> ?oapidoc.OapiOperation
+    for (t, op) in oapidoc.operations(doc)
+        if t == path_template and oapidoc.method_name(op.method) == method_name
+            return Some(op)
+    None
+
+// An operation's effective parameters: its path item's merged with its
+// own, which is the list a client actually sees.
+fn effective_parameters(doc: oapidoc.OapiDoc, path_template: Str,
+                        op: oapidoc.OapiOperation) -> [oapidoc.OapiParam]
+    match item_of(doc, path_template)
+        Some(item) => oapidoc.parameters_of(item, op)
+        // cov: skip — unreachable: `effective_parameters` is only reached for an operation `op_in` found in the same document; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+        None       => list.clone(op.parameters)
+
+// A parameter of a name.
+fn param_with(params: [oapidoc.OapiParam], name: Str) -> ?oapidoc.OapiParam
+    for p in params
+        if p.name == name
+            return Some(p)
+    None
+
+// A response of a status, `default` included.
+fn response_with(rs: [oapidoc.OapiResponse], status: Str) -> ?oapidoc.OapiResponse
+    for r in rs
+        if r.status == status
+            return Some(r)
+    None
+
+// A server of a URL.
+fn server_named(doc: oapidoc.OapiDoc, url: Str) -> Bool
+    var found = false
+    for s in doc.servers
+        if s.url == url
+            found = true
+    found
+
+// A named schema of a document.
+fn named_schema(doc: oapidoc.OapiDoc, name: Str) -> ?JsonValueH
+    for s in doc.components.schemas
+        if s.name == name
+            return Some(s.schema)
+    None
+
+// The media types of a list of them, by name.
+fn media_names(ms: [oapidoc.OapiMediaType]) -> [Str]
+    let out: [Str] = list.map(ms, m => m.media_type)
+    out
+
+// A media type added to or removed from a list of them.
+fn media_changes(path_template: Str, method_name: Str, old_names: [Str], new_names: [Str],
+                 out: [OapiChange]) -> [OapiChange]
+    var acc = out[:]
+    for name in new_names
+        if not list.contains(old_names, name)
+            acc = list.push(acc, OapiMediaTypeChanged(path_template, method_name, name, true))
+    for name in old_names
+        if not list.contains(new_names, name)
+            acc = list.push(acc, OapiMediaTypeChanged(path_template, method_name, name, false))
+    acc
+
+// A request body's media types, and nothing for a body that is absent.
+fn body_media_names(b: ?oapidoc.OapiRequestBody) -> [Str]
+    match b
+        Some(body) => media_names(body.content)
+        None       => []
+
+// Whether there is a request body at all.
+fn body_present(b: ?oapidoc.OapiRequestBody) -> Bool
+    match b
+        Some(_) => true
+        None    => false
+
+// The security requirements as JSON, for a comparison between two
+// documents. Rendering rather than comparing field by field, because
+// the two documents' lists are different values with no shared identity
+// and `json.equals` is the structural comparison the whole module
+// rests on.
+fn security_json(rs: [oapidoc.OapiSecurityReq]) -> JsonValueH
+    json.array(list.map(rs, r => oapidoc.security_req_value(r)))
+
+// The changes inside one operation both documents have, in the variant
+// order `OapiChange` declares.
+fn compare_operations(old_doc: oapidoc.OapiDoc, new_doc: oapidoc.OapiDoc, path_template: Str,
+                      method_name: Str, oo: oapidoc.OapiOperation, no: oapidoc.OapiOperation,
+                      out: [OapiChange]) -> [OapiChange]
+    var acc = out[:]
+    if oo.operation_id != no.operation_id
+        acc = list.push(acc, OapiOpIdChanged(path_template, method_name, oo.operation_id,
+                                             no.operation_id))
+    if no.deprecated and not oo.deprecated
+        acc = list.push(acc, OapiOpDeprecated(path_template, method_name))
+    let old_params = effective_parameters(old_doc, path_template, oo)
+    let new_params = effective_parameters(new_doc, path_template, no)
+    for p in new_params
+        match param_with(old_params, p.name)
+            None         =>
+                acc = list.push(acc, OapiParamAdded(path_template, method_name, p.name, p.required))
+            Some(before) =>
+                if before.required != p.required
+                    acc = list.push(acc, OapiParamRequiredChanged(path_template, method_name,
+                                                                  p.name, p.required))
+                if not schema_eq(oapidoc.schema_ref_value(before.schema),
+                                 oapidoc.schema_ref_value(p.schema))
+                    acc = list.push(acc, OapiParamSchemaChanged(path_template, method_name, p.name,
+                                                                oapidoc.schema_ref_value(before.schema),
+                                                                oapidoc.schema_ref_value(p.schema)))
+    for p in old_params
+        if param_with(new_params, p.name) == None
+            acc = list.push(acc, OapiParamRemoved(path_template, method_name, p.name))
+    var was_required = false
+    match oo.request_body
+        Some(body) =>
+            was_required = body.required
+        None       =>
+            was_required = false
+    var now_required = false
+    match no.request_body
+        Some(body) =>
+            now_required = body.required
+        None       =>
+            now_required = false
+    if body_present(oo.request_body) != body_present(no.request_body) or was_required != now_required
+        acc = list.push(acc, OapiBodyChanged(path_template, method_name, was_required, now_required))
+    acc = media_changes(path_template, method_name, body_media_names(oo.request_body),
+                        body_media_names(no.request_body), acc)
+    for r in no.responses
+        match response_with(oo.responses, r.status)
+            None         =>
+                acc = list.push(acc, OapiResponseChanged(path_template, method_name, r.status, true))
+            Some(before) =>
+                acc = media_changes(path_template, method_name, media_names(before.content),
+                                    media_names(r.content), acc)
+    for r in oo.responses
+        if response_with(no.responses, r.status) == None
+            acc = list.push(acc, OapiResponseChanged(path_template, method_name, r.status, false))
+    let old_security = oapidoc.security_of(old_doc, oo)
+    let new_security = oapidoc.security_of(new_doc, no)
+    if not json.equals(security_json(old_security), security_json(new_security))
+        acc = list.push(acc, OapiSecurityChanged(path_template, method_name,
+                                                 list.len(new_security) > 0))
+    acc
+
+// Every change inside one operation's place in the two documents.
+fn operation_changes(old_doc: oapidoc.OapiDoc, new_doc: oapidoc.OapiDoc, path_template: Str,
+                     method_name: Str, out: [OapiChange]) -> [OapiChange]
+    var acc = out[:]
+    let before = op_in(old_doc, path_template, method_name)
+    let after = op_in(new_doc, path_template, method_name)
+    match before
+        None     =>
+            match after
+                Some(_) =>
+                    acc = list.push(acc, OapiOpAdded(path_template, method_name))
+                // cov: skip — unreachable: `ordered_keys` is the union of both documents' operations, so one of the two always answers; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+                None    => ()
+        Some(oo) =>
+            match after
+                None     =>
+                    acc = list.push(acc, OapiOpRemoved(path_template, method_name))
+                Some(no) =>
+                    acc = compare_operations(old_doc, new_doc, path_template, method_name, oo, no, acc)
+    acc
+
+// The changes among the two documents' `components.schemas`.
+fn component_changes(old_doc: oapidoc.OapiDoc, new_doc: oapidoc.OapiDoc,
+                     out: [OapiChange]) -> [OapiChange]
+    var acc = out[:]
+    for s in new_doc.components.schemas
+        let at = "/components/schemas/${oapidoc.pointer_escape(s.name)}"
+        match named_schema(old_doc, s.name)
+            None         =>
+                acc = list.push(acc, OapiSchemaChanged(at, json.null(), s.schema))
+            Some(before) =>
+                if not schema_eq(before, s.schema)
+                    acc = list.push(acc, OapiSchemaChanged(at, before, s.schema))
+    for s in old_doc.components.schemas
+        if named_schema(new_doc, s.name) == None
+            acc = list.push(acc, OapiSchemaChanged("/components/schemas/${oapidoc.pointer_escape(s.name)}",
+                                                   s.schema, json.null()))
+    acc
+
+// The JSON Pointer a path and method are at, in a document's `paths`.
+fn path_pointer(path_template: Str, method_name: Str) -> Str
+    "/paths/${oapidoc.pointer_escape(path_template)}/${method_name}"
+
+// One change as an object a tool can read.
+fn change_object(c: OapiChange, audience: OapiAudience) -> JsonValueH
+    json.object([("change", json.string(change_text(c))),
+                 ("pointer", json.string(change_pointer(c))),
+                 ("breaking", json.bool(is_breaking(c, audience)))])
+
 // Every difference between two documents.
 //
 // In a stable order — by path template, then by method, then by the
@@ -136,7 +353,18 @@ pub enum OapiChange
 //     println(string_of_int(list.len(oapidiff.diff(a, b))))
 // ```
 pub fn diff(old_doc: oapidoc.OapiDoc, new_doc: oapidoc.OapiDoc) -> [OapiChange] []
-    todo("openapi-nv.oapidiff.diff")
+    var out: [OapiChange] = []
+    if old_doc.info.version != new_doc.info.version
+        out = list.push(out, OapiVersionChanged(old_doc.info.version, new_doc.info.version))
+    for s in old_doc.servers
+        if not server_named(new_doc, s.url)
+            out = list.push(out, OapiServerChanged(s.url, false))
+    for s in new_doc.servers
+        if not server_named(old_doc, s.url)
+            out = list.push(out, OapiServerChanged(s.url, true))
+    for key in ordered_keys(old_doc, new_doc)
+        out = operation_changes(old_doc, new_doc, key.0, key.1, out)
+    component_changes(old_doc, new_doc, out)
 
 // Whether one change breaks somebody, for an audience.
 //
@@ -145,7 +373,47 @@ pub fn diff(old_doc: oapidoc.OapiDoc, new_doc: oapidoc.OapiDoc) -> [OapiChange] 
 // breaks clients and not servers, and both are the other way round for
 // `OapiForServers`.
 pub fn is_breaking(c: OapiChange, audience: OapiAudience) -> Bool []
-    todo("openapi-nv.oapidiff.is_breaking")
+    match c
+        OapiOpAdded(_t, _m)                                =>
+            false
+        OapiOpRemoved(_t, _m)                              =>
+            true
+        OapiOpDeprecated(_t, _m)                           =>
+            false
+        OapiOpIdChanged(_t, _m, _a, _b)                    =>
+            true
+        OapiParamAdded(_t, _m, _n, required)               =>
+            match audience
+                OapiForClients => required
+                OapiForServers => false
+        OapiParamRemoved(_t, _m, _n)                       =>
+            false
+        OapiParamRequiredChanged(_t, _m, _n, now_required) =>
+            match audience
+                OapiForClients => now_required
+                OapiForServers => false
+        OapiParamSchemaChanged(_t, _m, _n, _a, _b)         =>
+            true
+        OapiBodyChanged(_t, _m, _was, now)                 =>
+            match audience
+                OapiForClients => now
+                OapiForServers => false
+        OapiMediaTypeChanged(_t, _m, _mt, added)           =>
+            not added
+        OapiResponseChanged(_t, _m, _s, added)             =>
+            match audience
+                OapiForClients => not added
+                OapiForServers => added
+        OapiSchemaChanged(_at, _a, _b)                     =>
+            true
+        OapiSecurityChanged(_t, _m, added)                 =>
+            match audience
+                OapiForClients => added
+                OapiForServers => false
+        OapiServerChanged(_url, added)                     =>
+            not added
+        OapiVersionChanged(_a, _b)                         =>
+            false
 
 // Only the breaking changes.
 //
@@ -153,19 +421,67 @@ pub fn is_breaking(c: OapiChange, audience: OapiAudience) -> Bool []
 // having: this version accepts everything the last one did and still
 // sends everything it sent.
 pub fn breaking(cs: [OapiChange], audience: OapiAudience) -> [OapiChange] []
-    todo("openapi-nv.oapidiff.breaking")
+    var out: [OapiChange] = []
+    for c in cs
+        if is_breaking(c, audience)
+            out = list.push(out, c)
+    out
 
 // Whether the two documents are compatible for an audience.
 pub fn is_compatible(old_doc: oapidoc.OapiDoc, new_doc: oapidoc.OapiDoc,
                      audience: OapiAudience) -> Bool []
-    todo("openapi-nv.oapidiff.is_compatible")
+    list.len(breaking(diff(old_doc, new_doc), audience)) == 0
 
 // One change's one-line report.
 //
 // The line a changelog carries, and the line a failing release gate
-// prints: what changed, where, and whether it breaks.
+// prints: what changed and where.
 pub fn change_text(c: OapiChange) -> Str []
-    todo("openapi-nv.oapidiff.change_text")
+    match c
+        OapiOpAdded(t, m)                                 =>
+            "added ${m} ${t}"
+        OapiOpRemoved(t, m)                               =>
+            "removed ${m} ${t}"
+        OapiOpDeprecated(t, m)                            =>
+            "deprecated ${m} ${t}"
+        OapiOpIdChanged(t, m, before, after)              =>
+            "renamed ${m} ${t}: ${before} became ${after}"
+        OapiParamAdded(_t, _m, n, required)               =>
+            match required
+                true  => "added the required parameter ${n}"
+                false => "added the optional parameter ${n}"
+        OapiParamRemoved(_t, _m, n)                       =>
+            "removed the parameter ${n}"
+        OapiParamRequiredChanged(_t, _m, n, now_required) =>
+            match now_required
+                true  => "made the parameter ${n} required"
+                false => "made the parameter ${n} optional"
+        OapiParamSchemaChanged(_t, _m, n, _a, _b)         =>
+            "changed the schema of the parameter ${n}"
+        OapiBodyChanged(_t, _m, _was, now)                =>
+            match now
+                true  => "made the request body required"
+                false => "made the request body optional or removed it"
+        OapiMediaTypeChanged(_t, _m, media_type, added)   =>
+            match added
+                true  => "added the media type ${media_type}"
+                false => "removed the media type ${media_type}"
+        OapiResponseChanged(_t, _m, status, added)        =>
+            match added
+                true  => "added the response ${status}"
+                false => "removed the response ${status}"
+        OapiSchemaChanged(at, _a, _b)                     =>
+            "changed the schema at ${at}"
+        OapiSecurityChanged(_t, _m, added)                =>
+            match added
+                true  => "added a security requirement"
+                false => "removed a security requirement"
+        OapiServerChanged(url, added)                     =>
+            match added
+                true  => "added the server ${url}"
+                false => "removed the server ${url}"
+        OapiVersionChanged(before, after)                 =>
+            "the API version went from ${before} to ${after}"
 
 // Where a change is, as a JSON Pointer into the new document.
 //
@@ -173,11 +489,49 @@ pub fn change_text(c: OapiChange) -> Str []
 // operation. Published so a tool can link a changelog line to the
 // document it is about.
 pub fn change_pointer(c: OapiChange) -> Str []
-    todo("openapi-nv.oapidiff.change_pointer")
+    match c
+        OapiOpAdded(t, m)                        =>
+            path_pointer(t, m)
+        OapiOpRemoved(_t, _m)                    =>
+            ""
+        OapiOpDeprecated(t, m)                   =>
+            path_pointer(t, m)
+        OapiOpIdChanged(t, m, _a, _b)            =>
+            "${path_pointer(t, m)}/operationId"
+        OapiParamAdded(t, m, _n, _required)      =>
+            "${path_pointer(t, m)}/parameters"
+        OapiParamRemoved(_t, _m, _n)             =>
+            ""
+        OapiParamRequiredChanged(t, m, _n, _now) =>
+            "${path_pointer(t, m)}/parameters"
+        OapiParamSchemaChanged(t, m, _n, _a, _b) =>
+            "${path_pointer(t, m)}/parameters"
+        OapiBodyChanged(t, m, _was, _now)        =>
+            "${path_pointer(t, m)}/requestBody"
+        OapiMediaTypeChanged(t, m, _mt, added)   =>
+            match added
+                true  => "${path_pointer(t, m)}"
+                false => ""
+        OapiResponseChanged(t, m, status, added) =>
+            match added
+                true  => "${path_pointer(t, m)}/responses/${oapidoc.pointer_escape(status)}"
+                false => ""
+        OapiSchemaChanged(at, _a, _b)            =>
+            at
+        OapiSecurityChanged(t, m, added)         =>
+            match added
+                true  => "${path_pointer(t, m)}/security"
+                false => ""
+        OapiServerChanged(_url, added)           =>
+            match added
+                true  => "/servers"
+                false => ""
+        OapiVersionChanged(_a, _b)               =>
+            "/info/version"
 
 // The changes as a JSON value, for a tool that reports them.
 pub fn changes_json(cs: [OapiChange], audience: OapiAudience) -> JsonValueH []
-    todo("openapi-nv.oapidiff.changes_json")
+    json.array(list.map(cs, c => change_object(c, audience)))
 
 // The semantic version bump a set of changes implies.
 //
@@ -187,7 +541,25 @@ pub fn changes_json(cs: [OapiChange], audience: OapiAudience) -> JsonValueH []
 // deriving it by hand from forty changes is where the mistake gets
 // made.
 pub fn suggested_bump(cs: [OapiChange], audience: OapiAudience) -> Str []
-    todo("openapi-nv.oapidiff.suggested_bump")
+    if list.len(breaking(cs, audience)) > 0
+        return "major"
+    var added = false
+    for c in cs
+        match c
+            OapiOpAdded(_t, _m)                  =>
+                added = true
+            OapiParamAdded(_t, _m, _n, _req)     =>
+                added = true
+            OapiResponseChanged(_t, _m, _s, a)   =>
+                added = added or a
+            OapiMediaTypeChanged(_t, _m, _mt, a) =>
+                added = added or a
+            OapiServerChanged(_url, a)           =>
+                added = added or a
+            _                                    => ()
+    if added
+        return "minor"
+    "patch"
 
 // Whether two schemas are the same document.
 //
@@ -198,4 +570,4 @@ pub fn suggested_bump(cs: [OapiChange], audience: OapiAudience) -> Str []
 // and because saying it out loud is the honest form of the limitation
 // the module header names.
 pub fn schema_eq(a: JsonValueH, b: JsonValueH) -> Bool []
-    todo("openapi-nv.oapidiff.schema_eq")
+    json.equals(a, b)

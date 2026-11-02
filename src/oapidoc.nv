@@ -1,7 +1,5 @@
 // oapidoc.nv — OpenAPI 3.1 as a typed value.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A DOCUMENT IS A VALUE AND NOT A JSON TREE.  The alternative — hand a
 // caller the parsed JSON and let them walk it — is what most OpenAPI
 // tooling does, and it is why most OpenAPI tooling disagrees about what
@@ -36,6 +34,17 @@
 // gateway, code generator and documentation renderer carries what it
 // needs, and a parser that dropped them would produce a document that
 // round-trips to something its owner does not recognise.
+//
+// THE JSON RENDERING LIVES HERE rather than in `oapijson`, because
+// resolving a `$ref` means walking the document as JSON and the walker
+// must see exactly the document the renderer writes.  `oapijson.to_json`
+// is the published spelling and delegates to `doc_value`; the seam is a
+// package-private function, which is how the two modules share a shape
+// without either importing the other.
+
+use std.json
+use std.list
+use std.str
 
 // Which HTTP method an operation is for.
 //
@@ -391,7 +400,29 @@ impl Error for OapiError
     // a document that came out of a parser has no line numbers left and
     // because a pointer is what the reader's own tooling understands.
     fn message(self) -> Str
-        todo("openapi-nv.oapidoc.OapiError.message")
+        match self
+            OapiMissingField(at, field_name)           =>
+                "missing ${field_name} at ${at}"
+            OapiWrongKind(at, expected, found)         =>
+                "${found} where a ${expected} belongs, at ${at}"
+            OapiUnsupportedVersion(found)              =>
+                "OpenAPI ${found} is not a version this package reads"
+            OapiUnresolvedRef(reference)               =>
+                "the reference ${reference} was not supplied"
+            OapiDanglingRef(pointer)                   =>
+                "nothing is at ${pointer}"
+            OapiRefCycle(pointer)                      =>
+                "the reference chain through ${pointer} returns to itself"
+            OapiBadPathTemplate(path_template, at)     =>
+                "${path_template} is not a path template, at byte ${at}"
+            OapiPathParamMismatch(path_template, name) =>
+                "${path_template} and the parameter ${name} disagree"
+            OapiDuplicateOperationId(operation_id)     =>
+                "two operations share the id ${operation_id}"
+            OapiUnknownSecurityScheme(name)            =>
+                "no security scheme is named ${name}"
+            OapiBadSchema(at, reason)                  =>
+                "the schema at ${at} was refused: ${reason}"
 
 // An empty document with a title and a version.
 //
@@ -403,31 +434,117 @@ impl Error for OapiError
 //     println(doc.info.title)
 // ```
 pub fn document(title: Str, version: Str) -> OapiDoc []
-    todo("openapi-nv.oapidoc.document")
+    OapiDoc { openapi: "3.1.0",
+              info: OapiInfo { title: title,
+                               summary: "",
+                               description: "",
+                               terms_of_service: "",
+                               contact: OapiContact { name: "", url: "", email: "" },
+                               license: OapiLicense { name: "", identifier: "", url: "" },
+                               version: version },
+              servers: [],
+              paths: [],
+              webhooks: [],
+              components: OapiComponents { schemas: [],
+                                           responses: [],
+                                           parameters: [],
+                                           request_bodies: [],
+                                           headers: [],
+                                           security_schemes: [] },
+              security: [],
+              tags: [],
+              extensions: [] }
 
 // The document with one more server.
 pub fn with_server(doc: OapiDoc, url: Str, description: Str) -> OapiDoc []
-    todo("openapi-nv.oapidoc.with_server")
+    let server = OapiServer { url: url, description: description, variables: [] }
+    OapiDoc { openapi: doc.openapi,
+              info: doc.info,
+              servers: list.concat(doc.servers, [server]),
+              paths: doc.paths,
+              webhooks: doc.webhooks,
+              components: doc.components,
+              security: doc.security,
+              tags: doc.tags,
+              extensions: doc.extensions }
 
 // The document with one more path item.
 pub fn with_path(doc: OapiDoc, item: OapiPathItem) -> OapiDoc []
-    todo("openapi-nv.oapidoc.with_path")
+    OapiDoc { openapi: doc.openapi,
+              info: doc.info,
+              servers: doc.servers,
+              paths: list.concat(doc.paths, [item]),
+              webhooks: doc.webhooks,
+              components: doc.components,
+              security: doc.security,
+              tags: doc.tags,
+              extensions: doc.extensions }
+
+// The document with one more webhook.
+//
+// The sibling of `with_path` for the object 3.1 added: a webhook key
+// is a name or a runtime expression rather than a URL, so `check`
+// leaves it out of the path-template rules, and everything else in the
+// document treats the two the same.
+pub fn with_webhook(doc: OapiDoc, item: OapiPathItem) -> OapiDoc []
+    OapiDoc { openapi: doc.openapi,
+              info: doc.info,
+              servers: doc.servers,
+              paths: doc.paths,
+              webhooks: list.concat(doc.webhooks, [item]),
+              components: doc.components,
+              security: doc.security,
+              tags: doc.tags,
+              extensions: doc.extensions }
 
 // The document with one more named schema in `components`.
 pub fn with_component_schema(doc: OapiDoc, name: Str, schema: JsonValueH) -> OapiDoc []
-    todo("openapi-nv.oapidoc.with_component_schema")
+    let named = OapiNamedSchema { name: name, schema: schema }
+    let schemas = list.concat(doc.components.schemas, [named])
+    let comps = OapiComponents { schemas: schemas,
+                                 responses: doc.components.responses,
+                                 parameters: doc.components.parameters,
+                                 request_bodies: doc.components.request_bodies,
+                                 headers: doc.components.headers,
+                                 security_schemes: doc.components.security_schemes }
+    OapiDoc { openapi: doc.openapi,
+              info: doc.info,
+              servers: doc.servers,
+              paths: doc.paths,
+              webhooks: doc.webhooks,
+              components: comps,
+              security: doc.security,
+              tags: doc.tags,
+              extensions: doc.extensions }
 
 // The document with one more tag.
 pub fn with_tag(doc: OapiDoc, name: Str, description: Str) -> OapiDoc []
-    todo("openapi-nv.oapidoc.with_tag")
+    let tag = OapiTag { name: name, description: description }
+    OapiDoc { openapi: doc.openapi,
+              info: doc.info,
+              servers: doc.servers,
+              paths: doc.paths,
+              webhooks: doc.webhooks,
+              components: doc.components,
+              security: doc.security,
+              tags: list.concat(doc.tags, [tag]),
+              extensions: doc.extensions }
 
 // A path item with one operation on it.
 pub fn path_item(path_template: Str, op: OapiOperation) -> OapiPathItem []
-    todo("openapi-nv.oapidoc.path_item")
+    OapiPathItem { path_template: path_template,
+                   summary: "",
+                   description: "",
+                   parameters: [],
+                   operations: [op] }
 
 // The path item with one more operation.
 pub fn with_operation(item: OapiPathItem, op: OapiOperation) -> OapiPathItem []
-    todo("openapi-nv.oapidoc.with_operation")
+    OapiPathItem { path_template: item.path_template,
+                   summary: item.summary,
+                   description: item.description,
+                   parameters: item.parameters,
+                   operations: list.concat(item.operations, [op]) }
 
 // An operation with a method, an id and one response.
 //
@@ -435,26 +552,555 @@ pub fn with_operation(item: OapiPathItem, op: OapiOperation) -> OapiPathItem []
 // the specification makes mandatory and an operation built without one
 // is a document that will not check.
 pub fn operation(method: OapiMethod, operation_id: Str, ok: OapiResponse) -> OapiOperation []
-    todo("openapi-nv.oapidoc.operation")
+    OapiOperation { method: method,
+                    operation_id: operation_id,
+                    summary: "",
+                    description: "",
+                    tags: [],
+                    parameters: [],
+                    request_body: None,
+                    responses: [ok],
+                    security: [],
+                    has_own_security: false,
+                    deprecated: false }
 
 // A response with a status and the description the specification
 // requires.
 pub fn response(status: Str, description: Str) -> OapiResponse []
-    todo("openapi-nv.oapidoc.response")
+    OapiResponse { status: status, description: description, headers: [], content: [] }
 
 // The response with one more media type.
 pub fn with_content(r: OapiResponse, media_type: Str, schema: OapiSchemaRef) -> OapiResponse []
-    todo("openapi-nv.oapidoc.with_content")
+    let mt = OapiMediaType { media_type: media_type, schema: schema, example: json.null() }
+    OapiResponse { status: r.status,
+                   description: r.description,
+                   headers: r.headers,
+                   content: list.concat(r.content, [mt]) }
 
 // A parameter, in a location, with a schema.
 pub fn parameter(name: Str, location: OapiParamIn, schema: OapiSchemaRef) -> OapiParam []
-    todo("openapi-nv.oapidoc.parameter")
+    let st = default_style(location)
+    OapiParam { name: name,
+                location: location,
+                description: "",
+                required: location == OapiInPath,
+                deprecated: false,
+                style: st,
+                explode: default_explode(st),
+                schema: schema }
+
+// ── The document as JSON ─────────────────────────────────────────────
+//
+// One spelling per document, and the inverse is `oapijson.from_json`.
+// The rule for a member: one the specification requires is always
+// written, and one it does not is written only when it carries
+// something, so that two equal documents render equal.
+
+// The style's own name in a document.
+fn style_name(s: OapiStyle) -> Str
+    match s
+        OapiStyleMatrix         => "matrix"
+        OapiStyleLabel          => "label"
+        OapiStyleForm           => "form"
+        OapiStyleSimple         => "simple"
+        OapiStyleSpaceDelimited => "spaceDelimited"
+        OapiStylePipeDelimited  => "pipeDelimited"
+        OapiStyleDeepObject     => "deepObject"
+
+// One schema reference as the JSON a document spells it with.
+//
+// An absent schema is the empty object, which is the specification's
+// own spelling for "constrains nothing".
+fn schema_ref_value(r: OapiSchemaRef) -> JsonValueH
+    match r
+        OapiSchemaAbsent         => json.object([])
+        OapiSchemaInline(schema) => schema
+        OapiRefLocal(pointer)    => json.object([("\$ref", json.string(pointer))])
+        OapiRefExternal(uri)     => json.object([("\$ref", json.string(uri))])
+
+// Contact details, omitting what is empty.
+fn contact_value(c: OapiContact) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = []
+    if str.len(c.name) > 0
+        pairs = list.push(pairs, ("name", json.string(c.name)))
+    if str.len(c.url) > 0
+        pairs = list.push(pairs, ("url", json.string(c.url)))
+    if str.len(c.email) > 0
+        pairs = list.push(pairs, ("email", json.string(c.email)))
+    json.object(pairs)
+
+// The licence, omitting what is empty.
+fn license_value(l: OapiLicense) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = []
+    if str.len(l.name) > 0
+        pairs = list.push(pairs, ("name", json.string(l.name)))
+    if str.len(l.identifier) > 0
+        pairs = list.push(pairs, ("identifier", json.string(l.identifier)))
+    if str.len(l.url) > 0
+        pairs = list.push(pairs, ("url", json.string(l.url)))
+    json.object(pairs)
+
+// The info object, in the specification's own member order.
+fn info_value(info: OapiInfo) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = [("title", json.string(info.title))]
+    if str.len(info.summary) > 0
+        pairs = list.push(pairs, ("summary", json.string(info.summary)))
+    if str.len(info.description) > 0
+        pairs = list.push(pairs, ("description", json.string(info.description)))
+    if str.len(info.terms_of_service) > 0
+        pairs = list.push(pairs, ("termsOfService", json.string(info.terms_of_service)))
+    let contact = contact_value(info.contact)
+    let contacts = json.len(contact) ?? 0
+    if contacts > 0
+        pairs = list.push(pairs, ("contact", contact))
+    let license = license_value(info.license)
+    let licenses = json.len(license) ?? 0
+    if licenses > 0
+        pairs = list.push(pairs, ("license", license))
+    pairs = list.push(pairs, ("version", json.string(info.version)))
+    json.object(pairs)
+
+// One server variable.
+fn server_var_value(v: OapiServerVar) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = []
+    if list.len(v.enum_values) > 0
+        pairs = list.push(pairs, ("enum", json.array(list.map(v.enum_values, e => json.string(e)))))
+    pairs = list.push(pairs, ("default", json.string(v.default_value)))
+    if str.len(v.description) > 0
+        pairs = list.push(pairs, ("description", json.string(v.description)))
+    json.object(pairs)
+
+// One server.
+fn server_value(s: OapiServer) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = [("url", json.string(s.url))]
+    if str.len(s.description) > 0
+        pairs = list.push(pairs, ("description", json.string(s.description)))
+    if list.len(s.variables) > 0
+        let vars: [(Str, JsonValueH)] = list.map(s.variables, v => (v.name, server_var_value(v)))
+        pairs = list.push(pairs, ("variables", json.object(vars)))
+    json.object(pairs)
+
+// One parameter.
+fn param_value(p: OapiParam) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = [("name", json.string(p.name)),
+                                      ("in", json.string(param_in_name(p.location)))]
+    if str.len(p.description) > 0
+        pairs = list.push(pairs, ("description", json.string(p.description)))
+    if p.required
+        pairs = list.push(pairs, ("required", json.bool(true)))
+    if p.deprecated
+        pairs = list.push(pairs, ("deprecated", json.bool(true)))
+    pairs = list.push(pairs, ("style", json.string(style_name(p.style))))
+    pairs = list.push(pairs, ("explode", json.bool(p.explode)))
+    pairs = list.push(pairs, ("schema", schema_ref_value(p.schema)))
+    json.object(pairs)
+
+// One header of a response.
+fn header_value(h: OapiHeaderSpec) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = []
+    if str.len(h.description) > 0
+        pairs = list.push(pairs, ("description", json.string(h.description)))
+    if h.required
+        pairs = list.push(pairs, ("required", json.bool(true)))
+    if h.deprecated
+        pairs = list.push(pairs, ("deprecated", json.bool(true)))
+    pairs = list.push(pairs, ("schema", schema_ref_value(h.schema)))
+    json.object(pairs)
+
+// One media type.
+fn media_type_value(m: OapiMediaType) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = [("schema", schema_ref_value(m.schema))]
+    if not json.is_null(m.example)
+        pairs = list.push(pairs, ("example", m.example))
+    json.object(pairs)
+
+// A request body.
+fn request_body_value(b: OapiRequestBody) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = []
+    if str.len(b.description) > 0
+        pairs = list.push(pairs, ("description", json.string(b.description)))
+    if b.required
+        pairs = list.push(pairs, ("required", json.bool(true)))
+    if list.len(b.content) > 0
+        pairs = list.push(pairs, ("content", media_types_value(b.content)))
+    json.object(pairs)
+
+// A response, whose description the specification requires.
+fn response_value(r: OapiResponse) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = [("description", json.string(r.description))]
+    if list.len(r.headers) > 0
+        pairs = list.push(pairs, ("headers", headers_value(r.headers)))
+    if list.len(r.content) > 0
+        pairs = list.push(pairs, ("content", media_types_value(r.content)))
+    json.object(pairs)
+
+// One operation.
+fn operation_value(op: OapiOperation) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = []
+    if str.len(op.operation_id) > 0
+        pairs = list.push(pairs, ("operationId", json.string(op.operation_id)))
+    if str.len(op.summary) > 0
+        pairs = list.push(pairs, ("summary", json.string(op.summary)))
+    if str.len(op.description) > 0
+        pairs = list.push(pairs, ("description", json.string(op.description)))
+    if list.len(op.tags) > 0
+        pairs = list.push(pairs, ("tags", json.array(list.map(op.tags, t => json.string(t)))))
+    if list.len(op.parameters) > 0
+        pairs = list.push(pairs, ("parameters",
+                                  json.array(list.map(op.parameters, p => param_value(p)))))
+    match op.request_body
+        Some(body) =>
+            pairs = list.push(pairs, ("requestBody", request_body_value(body)))
+        None       => ()
+    pairs = list.push(pairs, ("responses", responses_value(op.responses)))
+    if op.has_own_security
+        pairs = list.push(pairs, ("security",
+                                  json.array(list.map(op.security, r => security_req_value(r)))))
+    if op.deprecated
+        pairs = list.push(pairs, ("deprecated", json.bool(true)))
+    json.object(pairs)
+
+// One path item: the operations are members keyed by method.
+fn path_item_value(item: OapiPathItem) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = []
+    if str.len(item.summary) > 0
+        pairs = list.push(pairs, ("summary", json.string(item.summary)))
+    if str.len(item.description) > 0
+        pairs = list.push(pairs, ("description", json.string(item.description)))
+    if list.len(item.parameters) > 0
+        pairs = list.push(pairs, ("parameters",
+                                  json.array(list.map(item.parameters, p => param_value(p)))))
+    pairs = list.concat(pairs, list.map(item.operations, op => (method_name(op.method), operation_value(op))))
+    json.object(pairs)
+
+// A paths object: path templates are members.
+fn path_items_value(items: [OapiPathItem]) -> JsonValueH
+    let pairs: [(Str, JsonValueH)] = list.map(items, item => (item.path_template, path_item_value(item)))
+    json.object(pairs)
+
+// A content object: media types are members.
+fn media_types_value(ms: [OapiMediaType]) -> JsonValueH
+    let pairs: [(Str, JsonValueH)] = list.map(ms, m => (m.media_type, media_type_value(m)))
+    json.object(pairs)
+
+// A headers object: header names are members.
+fn headers_value(hs: [OapiHeaderSpec]) -> JsonValueH
+    let pairs: [(Str, JsonValueH)] = list.map(hs, h => (h.name, header_value(h)))
+    json.object(pairs)
+
+// A responses object: statuses are members.
+fn responses_value(rs: [OapiResponse]) -> JsonValueH
+    let pairs: [(Str, JsonValueH)] = list.map(rs, r => (r.status, response_value(r)))
+    json.object(pairs)
+
+// One security requirement: scheme names are members, of scope lists.
+fn security_req_value(r: OapiSecurityReq) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = []
+    for (name, scopes) in r.schemes
+        pairs = list.push(pairs, (name, json.array(list.map(scopes, s => json.string(s)))))
+    json.object(pairs)
+
+// One security scheme.
+fn security_scheme_value(s: OapiSecurityScheme) -> JsonValueH
+    match s
+        OapiSecApiKey(name, location, description)      =>
+            api_key_value(name, param_in_name(location), description)
+        OapiSecHttp(scheme, bearer_format, description) =>
+            http_scheme_value(scheme, bearer_format, description)
+        OapiSecOAuth2(flows, description)               =>
+            oauth2_value(flows, description)
+        OapiSecOpenIdConnect(url, description)          =>
+            openid_value(url, description)
+        OapiSecMutualTls(description)                   =>
+            described_value("mutualTLS", description)
+
+// The description member, when there is one.
+fn with_description(pairs: [(Str, JsonValueH)], description: Str) -> [(Str, JsonValueH)]
+    var out = pairs[:]
+    if str.len(description) > 0
+        out = list.push(out, ("description", json.string(description)))
+    out
+
+// An `apiKey` scheme.
+fn api_key_value(name: Str, location: Str, description: Str) -> JsonValueH
+    let pairs = with_description([("type", json.string("apiKey")),
+                                  ("name", json.string(name)),
+                                  ("in", json.string(location))],
+                                  description)
+    json.object(pairs)
+
+// An `http` scheme.
+fn http_scheme_value(scheme: Str, bearer_format: Str, description: Str) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = [("type", json.string("http")),
+                                      ("scheme", json.string(scheme))]
+    if str.len(bearer_format) > 0
+        pairs = list.push(pairs, ("bearerFormat", json.string(bearer_format)))
+    json.object(with_description(pairs, description))
+
+// An `oauth2` scheme, with its flows carried as written.
+fn oauth2_value(flows: JsonValueH, description: Str) -> JsonValueH
+    let pairs = with_description([("type", json.string("oauth2")),
+                                  ("flows", flows)],
+                                  description)
+    json.object(pairs)
+
+// An `openIdConnect` scheme.
+fn openid_value(url: Str, description: Str) -> JsonValueH
+    let pairs = with_description([("type", json.string("openIdConnect")),
+                                  ("openIdConnectUrl", json.string(url))],
+                                  description)
+    json.object(pairs)
+
+// A scheme whose only other member is its description.
+fn described_value(scheme_type: Str, description: Str) -> JsonValueH
+    let pairs = with_description([("type", json.string(scheme_type))], description)
+    json.object(pairs)
+
+// The components object.
+fn components_value(c: OapiComponents) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = []
+    if list.len(c.schemas) > 0
+        let schemas: [(Str, JsonValueH)] = list.map(c.schemas, s => (s.name, s.schema))
+        pairs = list.push(pairs, ("schemas", json.object(schemas)))
+    if list.len(c.responses) > 0
+        var responses: [(Str, JsonValueH)] = []
+        for (name, r) in c.responses
+            responses = list.push(responses, (name, response_value(r)))
+        pairs = list.push(pairs, ("responses", json.object(responses)))
+    if list.len(c.parameters) > 0
+        var params: [(Str, JsonValueH)] = []
+        for (name, p) in c.parameters
+            params = list.push(params, (name, param_value(p)))
+        pairs = list.push(pairs, ("parameters", json.object(params)))
+    if list.len(c.request_bodies) > 0
+        var bodies: [(Str, JsonValueH)] = []
+        for (name, b) in c.request_bodies
+            bodies = list.push(bodies, (name, request_body_value(b)))
+        pairs = list.push(pairs, ("requestBodies", json.object(bodies)))
+    if list.len(c.headers) > 0
+        var hs: [(Str, JsonValueH)] = []
+        for (name, h) in c.headers
+            hs = list.push(hs, (name, header_value(h)))
+        pairs = list.push(pairs, ("headers", json.object(hs)))
+    if list.len(c.security_schemes) > 0
+        var schemes: [(Str, JsonValueH)] = []
+        for (name, s) in c.security_schemes
+            schemes = list.push(schemes, (name, security_scheme_value(s)))
+        pairs = list.push(pairs, ("securitySchemes", json.object(schemes)))
+    json.object(pairs)
+
+// One tag.
+fn tag_value(t: OapiTag) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = [("name", json.string(t.name))]
+    if str.len(t.description) > 0
+        pairs = list.push(pairs, ("description", json.string(t.description)))
+    json.object(pairs)
+
+// The document as the JSON a document is.
+//
+// `openapi`, `info` and `paths` are always written; a document with no
+// paths at all is one that describes nothing, and saying so is better
+// than an object whose members depend on whether they were empty. The
+// `x-` extensions are written last, in the order they arrived.
+fn doc_value(doc: OapiDoc) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = [("openapi", json.string(doc.openapi)),
+                                      ("info", info_value(doc.info))]
+    if list.len(doc.servers) > 0
+        pairs = list.push(pairs, ("servers",
+                                  json.array(list.map(doc.servers, s => server_value(s)))))
+    pairs = list.push(pairs, ("paths", path_items_value(doc.paths)))
+    if list.len(doc.webhooks) > 0
+        pairs = list.push(pairs, ("webhooks", path_items_value(doc.webhooks)))
+    if components_present(doc.components)
+        pairs = list.push(pairs, ("components", components_value(doc.components)))
+    if list.len(doc.security) > 0
+        pairs = list.push(pairs, ("security",
+                                  json.array(list.map(doc.security, r => security_req_value(r)))))
+    if list.len(doc.tags) > 0
+        pairs = list.push(pairs, ("tags", json.array(list.map(doc.tags, t => tag_value(t)))))
+    for (k, v) in doc.extensions
+        pairs = list.push(pairs, (k, v))
+    json.object(pairs)
+
+// Whether the components object carries anything at all.
+fn components_present(c: OapiComponents) -> Bool
+    list.len(c.schemas) > 0 or list.len(c.responses) > 0 or list.len(c.parameters) > 0
+        or list.len(c.request_bodies) > 0 or list.len(c.headers) > 0
+        or list.len(c.security_schemes) > 0
+
+// ── JSON Pointers ────────────────────────────────────────────────────
+//
+// RFC 6901, and the two halves that make a name with a `/` in it work:
+// `~1` is a slash and `~0` is a tilde, ESCAPED in that order and
+// UNESCAPED in the other one. A pointer resolved by splitting on `/`
+// without either step cannot name `#/components/schemas/Pet~1Store`.
+
+// A reference token, escaped (`~` then `/`, in that order).
+fn pointer_escape(seg: Str) -> Str
+    str.replace(str.replace(seg, "~", "~0"), "/", "~1")
+
+// A reference token, unescaped (`~1` then `~0`, in that order).
+fn pointer_unescape(seg: Str) -> Str
+    str.replace(str.replace(seg, "~1", "/"), "~0", "~")
+
+// The reference tokens of a pointer: `""` for the whole document, and
+// the leading `/` of `/a/b` is a separator rather than a token.
+fn pointer_segments(pointer: Str) -> [Str]
+    var parts: [Str] = list.map(str.split(pointer, "/"), raw => pointer_unescape(raw))
+    if list.len(parts) > 0
+        match list.first(parts)
+            Some(head) =>
+                if head == ""
+                    parts = list.slice(parts, 1, list.len(parts))
+            // cov: skip — unreachable: the `if` above already answered that `parts` is not empty; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+            None       => ()
+    parts
+
+// The value a pointer names, or `None`. An object's member by name, an
+// array's element by index, and nothing through anything else.
+fn json_pointer(root: JsonValueH, segments: [Str]) -> ?JsonValueH
+    var current = root
+    for seg in segments
+        match json.type_of(current)
+            "object" =>
+                match json.get(current, seg)
+                    Some(next) =>
+                        current = next
+                    None       =>
+                        return None
+            "array"  =>
+                match str.to_int(seg)
+                    Some(i) =>
+                        match json.index(current, i)
+                            Some(next) =>
+                                current = next
+                            None       =>
+                                return None
+                    None    =>
+                        return None
+            _        =>
+                return None
+    Some(current)
+
+// The `$ref` a value is, when the whole value is one.
+fn ref_of_value(v: JsonValueH) -> ?Str
+    json.get_str(v, "\$ref")
+
+// Every `$ref` in a JSON value, in document order, an object's `$ref`
+// member first and then its other members.
+fn refs_in(v: JsonValueH) -> [Str]
+    var found: [Str] = []
+    match json.type_of(v)
+        "object" =>
+            let keys = json.keys(v)
+            match json.get_str(v, "\$ref")
+                Some(uri) =>
+                    found = list.push(found, uri)
+                None      => ()
+            for k in keys
+                if k != "\$ref"
+                    match json.get(v, k)
+                        Some(member) =>
+                            found = list.concat(found, refs_in(member))
+                        // cov: skip — unreachable: `key` came from `json.keys(v)`, so `json.get` answers it; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+                        None         => ()
+        "array"  =>
+            var i = 0
+            let n = json.len(v) ?? 0
+            while i < n
+                match json.index(v, i)
+                    Some(member) =>
+                        found = list.concat(found, refs_in(member))
+                    // cov: skip — unreachable: `i` is inside the length `json.len` gave, so `json.index` answers it; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+                    None         => ()
+                i = i + 1
+        _        => ()
+    found
+
+// Where a chain of whole-value local references ends.
+//
+// `Ok(ptr)` when the last value in the chain is not a reference, with
+// `ptr` a pointer into this document or, when the chain left it, the
+// URI of the document it left for. `Err(OapiRefCycle)` when the chain
+// returns to a pointer it has already visited — which is what a $ref
+// resolved without cycle detection does not survive — and
+// `Err(OapiDanglingRef)` when a step names nothing.
+fn chain_end(root: JsonValueH, start: Str) -> Result<Str, OapiError>
+    var seen: [Str] = []
+    var current = start
+    while str.starts_with(current, "#")
+        if list.contains(seen, current)
+            return Err(OapiRefCycle(current))
+        seen = list.push(seen, current)
+        let tail = str.slice(current, 1, str.len(current))
+        match json_pointer(root, pointer_segments(tail))
+            None    =>
+                return Err(OapiDanglingRef(current))
+            Some(v) =>
+                match ref_of_value(v)
+                    Some(next) =>
+                        current = next
+                    None       =>
+                        return Ok(current)
+    Ok(current)
 
 // ── Reading a document ───────────────────────────────────────────────
 
+// The index of the `}` closing the `{` at `open`, or -1 when the brace
+// never closes. A path template's parameters do not nest.
+fn brace_close(s: Str, open: Int) -> Int
+    match str.index_from(s, "}", open + 1)
+        Some(j) => j
+        None    => -1
+
+// How a template fails to be one: no leading `/`, a `}` with no `{`, a
+// `{` with no `}`, or an empty `{}`. The answer is the byte to blame.
+fn bad_template(path_template: Str) -> ?Int
+    let n = str.len(path_template)
+    if n == 0 or str.slice(path_template, 0, 1) != "/"
+        return Some(0)
+    var i = 0
+    while i < n
+        let c = str.slice(path_template, i, i + 1)
+        if c == "}"
+            return Some(i)
+        elif c == "{"
+            let close = brace_close(path_template, i)
+            if close < 0
+                return Some(i)
+            elif close == i + 1
+                return Some(i)
+            else
+                i = close + 1
+        else
+            i = i + 1
+    None
+
+// The parameter of a name in a location, or `None`. Names are compared
+// exactly, and a location is part of what identifies one.
+fn param_named(params: [OapiParam], name: Str, location: OapiParamIn) -> ?OapiParam
+    for p in params
+        if p.name == name and p.location == location
+            return Some(p)
+    None
+
+// Whether a scheme name is defined by the document's components.
+fn scheme_defined(doc: OapiDoc, name: Str) -> Bool
+    var found = false
+    for (defined, _scheme) in doc.components.security_schemes
+        if defined == name
+            found = true
+    found
+
 // The operation at a method and a path template, if there is one.
 pub fn find_operation(doc: OapiDoc, method: OapiMethod, path_template: Str) -> ?OapiOperation []
-    todo("openapi-nv.oapidoc.find_operation")
+    let items = list.concat(doc.paths, doc.webhooks)
+    for item in items
+        if item.path_template == path_template
+            for op in item.operations
+                if op.method == method
+                    return Some(op)
+    None
 
 // Every operation in the document, with the path template it is on.
 //
@@ -462,7 +1108,11 @@ pub fn find_operation(doc: OapiDoc, method: OapiMethod, path_template: Str) -> ?
 // diff — and the one that is easy to write wrongly, because webhooks
 // are path items too and a walk over `paths` alone misses them.
 pub fn operations(doc: OapiDoc) -> [(Str, OapiOperation)] []
-    todo("openapi-nv.oapidoc.operations")
+    var out: [(Str, OapiOperation)] = []
+    let items = list.concat(doc.paths, doc.webhooks)
+    for item in items
+        out = list.concat(out, list.map(item.operations, op => (item.path_template, op)))
+    out
 
 // An operation's parameters, MERGED with its path item's.
 //
@@ -472,7 +1122,17 @@ pub fn operations(doc: OapiDoc) -> [(Str, OapiOperation)] []
 // would miss half the parameters on a well-written document — which is
 // the single most common bug in OpenAPI tooling.
 pub fn parameters_of(item: OapiPathItem, op: OapiOperation) -> [OapiParam] []
-    todo("openapi-nv.oapidoc.parameters_of")
+    var out: [OapiParam] = []
+    for p in item.parameters
+        match param_named(op.parameters, p.name, p.location)
+            Some(own) =>
+                out = list.push(out, own)
+            None      =>
+                out = list.push(out, p)
+    for own in op.parameters
+        if param_named(item.parameters, own.name, own.location) == None
+            out = list.push(out, own)
+    out
 
 // The security an operation actually requires.
 //
@@ -483,14 +1143,31 @@ pub fn parameters_of(item: OapiPathItem, op: OapiOperation) -> [OapiParam] []
 // absent one are the same value, and the difference is whether an
 // endpoint needs a token.
 pub fn security_of(doc: OapiDoc, op: OapiOperation) -> [OapiSecurityReq] []
-    todo("openapi-nv.oapidoc.security_of")
+    if op.has_own_security
+        op.security[:]
+    else
+        doc.security[:]
 
 // The parameter names a path template declares, in order.
 //
 // `["id"]` for `/users/{id}`. What `check` compares an operation's path
 // parameters against.
 pub fn template_params(path_template: Str) -> [Str] []
-    todo("openapi-nv.oapidoc.template_params")
+    var out: [Str] = []
+    var i = 0
+    let n = str.len(path_template)
+    while i < n
+        let c = str.slice(path_template, i, i + 1)
+        if c == "{"
+            let close = brace_close(path_template, i)
+            if close > i + 1
+                out = list.push(out, str.slice(path_template, i + 1, close))
+                i = close + 1
+            else
+                i = n
+        else
+            i = i + 1
+    out
 
 // Every `$ref` in the document that names another document.
 //
@@ -505,15 +1182,97 @@ pub fn template_params(path_template: Str) -> [Str] []
 //
 // A document from outside therefore cannot make a program fetch a URL.
 pub fn external_refs(doc: OapiDoc) -> [Str] []
-    todo("openapi-nv.oapidoc.external_refs")
+    var out: [Str] = []
+    for r in refs_in(doc_value(doc))
+        if not str.starts_with(r, "#") and not list.contains(out, r)
+            out = list.push(out, r)
+    out
 
 // Every local `$ref` that points at nothing in this document.
 pub fn dangling_refs(doc: OapiDoc) -> [Str] []
-    todo("openapi-nv.oapidoc.dangling_refs")
+    let root = doc_value(doc)
+    var out: [Str] = []
+    for r in refs_in(root)
+        if str.starts_with(r, "#") and not list.contains(out, r)
+            let tail = str.slice(r, 1, str.len(r))
+            match json_pointer(root, pointer_segments(tail))
+                Some(_) => ()
+                None    =>
+                    out = list.push(out, r)
+    out
 
 // A local `$ref` resolved to the schema it names.
 pub fn resolve_local(doc: OapiDoc, pointer: Str) -> ?JsonValueH []
-    todo("openapi-nv.oapidoc.resolve_local")
+    if not str.starts_with(pointer, "#")
+        return None
+    let root = doc_value(doc)
+    match chain_end(root, pointer)
+        Ok(end) =>
+            if not str.starts_with(end, "#")
+                None
+            else
+                let tail = str.slice(end, 1, str.len(end))
+                json_pointer(root, pointer_segments(tail))
+        Err(_)  =>
+            None
+
+// The fault a `paths` key can carry on its own: not being a path.
+//
+// Applied to `paths` and not to `webhooks`, because a webhook key is
+// not a URL — 3.1 lets it be a name (`newPet`) or a runtime expression
+// (`{$request.body#/callbackUrl}`), and neither has a leading slash.
+fn template_faults(item: OapiPathItem, errs: [OapiError]) -> [OapiError]
+    var out = errs[:]
+    match bad_template(item.path_template)
+        Some(at) =>
+            out = list.push(out, OapiBadPathTemplate(item.path_template, at))
+        None     => ()
+    out
+
+// The two directions a path template's parameters and an operation's
+// must agree.
+//
+// A `{id}` with no `id` parameter is a template nothing fills in, and
+// an `in: path` parameter the template does not name is a parameter
+// nothing ever sends; both are refused. A question about a PATH only,
+// for the reason `template_faults` gives.
+fn param_faults(item: OapiPathItem, errs: [OapiError]) -> [OapiError]
+    var out = errs[:]
+    let declared = template_params(item.path_template)
+    for op in item.operations
+        let merged = parameters_of(item, op)
+        for name in declared
+            match param_named(merged, name, OapiInPath)
+                Some(_) => ()
+                None    =>
+                    out = list.push(out, OapiPathParamMismatch(item.path_template,
+                                                                     name))
+        for p in merged
+            if p.location == OapiInPath and not list.contains(declared, p.name)
+                out = list.push(out, OapiPathParamMismatch(item.path_template, p.name))
+    out
+
+// The faults of the operations an item holds, and the operation ids
+// they contribute to the document: an `operationId` used twice, and a
+// security requirement naming a scheme nobody defined.
+//
+// Applied to `webhooks` as well as `paths`, because an operation is an
+// operation wherever it is written.
+fn operation_faults(doc: OapiDoc, item: OapiPathItem, ids: [Str],
+                    errs: [OapiError]) -> ([Str], [OapiError])
+    var seen = ids[:]
+    var out = errs[:]
+    for op in item.operations
+        if str.len(op.operation_id) > 0
+            if list.contains(seen, op.operation_id)
+                out = list.push(out, OapiDuplicateOperationId(op.operation_id))
+            else
+                seen = list.push(seen, op.operation_id)
+        for req in security_of(doc, op)
+            for (name, _scopes) in req.schemes
+                if not scheme_defined(doc, name)
+                    out = list.push(out, OapiUnknownSecurityScheme(name))
+    (seen, out)
 
 // Everything wrong with the document that is not a parse error.
 //
@@ -521,24 +1280,74 @@ pub fn resolve_local(doc: OapiDoc, pointer: Str) -> ?JsonValueH []
 // mistakes should tell its author about six. The list is the one
 // `OapiError` names: a path template and its parameters disagreeing, a
 // duplicated `operationId`, a security requirement naming a scheme
-// nobody defined, a licence with both an identifier and a URL.
+// nobody defined, and a `$ref` that dangles or returns to itself.
+//
+// The two faults `OapiError` has no case for are reported by the
+// functions that can name them: an operation with no `operationId`, and
+// a server variable whose `enum` excludes its own `default` — see the
+// CHANGELOG's `### Known`.
 pub fn check(doc: OapiDoc) -> [OapiError] []
-    todo("openapi-nv.oapidoc.check")
+    var errs: [OapiError] = []
+    var ids: [Str] = []
+    for item in doc.paths
+        errs = template_faults(item, errs)
+        errs = param_faults(item, errs)
+        let pair = operation_faults(doc, item, ids, errs)
+        ids = pair.0[:]
+        errs = pair.1[:]
+    for item in doc.webhooks
+        let pair = operation_faults(doc, item, ids, errs)
+        ids = pair.0[:]
+        errs = pair.1[:]
+    for req in doc.security
+        for (name, _scopes) in req.schemes
+            if not scheme_defined(doc, name)
+                errs = list.push(errs, OapiUnknownSecurityScheme(name))
+    errs = list.concat(errs, list.map(dangling_refs(doc), ptr => OapiDanglingRef(ptr)))
+    let root = doc_value(doc)
+    for r in refs_in(root)
+        if str.starts_with(r, "#")
+            match chain_end(root, r)
+                Err(OapiRefCycle(ptr)) =>
+                    errs = list.push(errs, OapiRefCycle(ptr))
+                _                      => ()
+    errs
 
 // The method's name as a document spells it: lowercase.
 pub fn method_name(m: OapiMethod) -> Str []
-    todo("openapi-nv.oapidoc.method_name")
+    match m
+        OapiGet     => "get"
+        OapiPut     => "put"
+        OapiPost    => "post"
+        OapiDelete  => "delete"
+        OapiOptions => "options"
+        OapiHead    => "head"
+        OapiPatch   => "patch"
+        OapiTrace   => "trace"
 
 // The method a name spells, or `None`.
 //
 // Compared case-insensitively on the way in, because a document is
 // written by hand and `GET` appears in one about as often as `get`.
 pub fn method_named(name: Str) -> ?OapiMethod []
-    todo("openapi-nv.oapidoc.method_named")
+    match str.lower(name)
+        "get"     => Some(OapiGet)
+        "put"     => Some(OapiPut)
+        "post"    => Some(OapiPost)
+        "delete"  => Some(OapiDelete)
+        "options" => Some(OapiOptions)
+        "head"    => Some(OapiHead)
+        "patch"   => Some(OapiPatch)
+        "trace"   => Some(OapiTrace)
+        _         => None
 
 // The location's name as a document spells it.
 pub fn param_in_name(location: OapiParamIn) -> Str []
-    todo("openapi-nv.oapidoc.param_in_name")
+    match location
+        OapiInPath   => "path"
+        OapiInQuery  => "query"
+        OapiInHeader => "header"
+        OapiInCookie => "cookie"
 
 // The default `style` for a location, per the specification.
 //
@@ -546,7 +1355,10 @@ pub fn param_in_name(location: OapiParamIn) -> Str []
 // because the default is not the same everywhere and a caller building
 // a parameter by hand will use the wrong one.
 pub fn default_style(location: OapiParamIn) -> OapiStyle []
-    todo("openapi-nv.oapidoc.default_style")
+    match location
+        OapiInQuery  => OapiStyleForm
+        OapiInCookie => OapiStyleForm
+        _            => OapiStyleSimple
 
 // The default `explode` for a style, per the specification.
 //
@@ -554,4 +1366,4 @@ pub fn default_style(location: OapiParamIn) -> OapiStyle []
 // `?tags=a&tags=b` is the default query spelling and `?tags=a,b` needs
 // `explode: false` said out loud.
 pub fn default_explode(style: OapiStyle) -> Bool []
-    todo("openapi-nv.oapidoc.default_explode")
+    style == OapiStyleForm

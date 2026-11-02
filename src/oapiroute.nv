@@ -1,7 +1,5 @@
 // oapiroute.nv — the paths object, derived from the route table.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A ROUTE TABLE AND A PATHS OBJECT ARE THE SAME FACTS WRITTEN TWICE,
 // and the copy that is not executed is the one that goes stale.  A
 // service adds an endpoint, nobody updates the description, and six
@@ -37,6 +35,8 @@
 // response and no description: useless to a reader, and exactly right
 // as the thing `drift` compares against.
 
+use std.list
+use std.str
 use oapidoc
 use routepat
 use routetree
@@ -103,6 +103,229 @@ pub enum OapiDrift
     // spell it.
     OapiDriftUnspellable(pattern: Str)
 
+// ── The two spellings ────────────────────────────────────────────────
+//
+// A router-nv pattern and an OpenAPI path template name the same
+// parameters in different punctuation, `:id` and `{id}`.  The
+// conversion goes through the pattern's SEGMENTS rather than its text:
+// a `:` starts a parameter only at a segment boundary, which is a rule
+// `routepat.parse_pattern` has already applied, and a walk over the
+// bytes would have to apply it a second time and get it right twice.
+
+// One parameter name in the template's spelling.
+fn braced(name: Str) -> Str
+    "{${name}}"
+
+// One parameter name in the router's spelling.
+fn coloned(name: Str) -> Str
+    ":${name}"
+
+// Whether the segment beginning at `start` binds a parameter, which in
+// a router-nv pattern is the byte before it being a `:`.
+fn param_segment(source: Str, start: Int) -> Bool
+    str.slice(source, start - 1, start) == ":"
+
+// The template a parsed pattern spells, or `None` when it ends in a
+// catch-all.
+fn template_of(p: routepat.RoutePattern) -> ?Str
+    if routepat.pattern_has_catch_all(p)
+        return None
+    var parts: [Str] = []
+    for seg in p.segments
+        let text = str.slice(p.source, seg.text.start, seg.text.start + seg.text.len)
+        if param_segment(p.source, seg.text.start)
+            parts = list.push(parts, braced(text))
+        else
+            parts = list.push(parts, text)
+    Some("/${str.join(parts, "/")}")
+
+// ── Deriving ─────────────────────────────────────────────────────────
+//
+// A route table knows a path, the parameters in it and the methods it
+// answers.  Everything else a reader needs — what an operation returns,
+// what it accepts, what it is called, what it is for — is the caller's
+// `OapiRouteMeta`, because the table does not know it and no amount of
+// care would make it.  What the derivation adds from the table is the
+// path parameters: every `{name}` in the template becomes a required
+// path parameter, which is what the specification says a path parameter
+// is.
+
+// The first route id that produced a template, or `None`.
+fn template_seen(seen: [(Str, Int)], template: Str) -> ?Int
+    for pair in seen
+        if pair.0 == template
+            return Some(pair.1)
+    None
+
+// The schema the caller gave for a parameter name, or `None`.
+fn schema_for(pairs: [(Str, oapidoc.OapiSchemaRef)], name: Str) -> ?oapidoc.OapiSchemaRef
+    for pair in pairs
+        if pair.0 == name
+            return Some(pair.1)
+    None
+
+// The meta for a route id and method, or `None`.
+fn meta_for(metas: [OapiRouteMeta], route_id: Int, method: oapidoc.OapiMethod) -> ?OapiRouteMeta
+    for m in metas
+        if m.route_id == route_id and m.method == method
+            return Some(m)
+    None
+
+// The operation a route and its meta describe.
+//
+// Every template parameter becomes a required path parameter.  A schema
+// the caller gave for a name the template does not mention becomes a
+// query parameter: a route's `:id` is the only parameter it can carry
+// in the path, so a name the path does not mention is passed some other
+// way, and the query string is the one a route table has no spelling
+// for.
+fn operation_from(meta: OapiRouteMeta, template: Str) -> oapidoc.OapiOperation
+    let names = oapidoc.template_params(template)
+    var params: [oapidoc.OapiParam] = []
+    for name in names
+        var schema = OapiSchemaAbsent
+        match schema_for(meta.param_schemas, name)
+            Some(given) =>
+                schema = given
+            None        => ()
+        params = list.push(params, oapidoc.parameter(name, OapiInPath, schema))
+    for pair in meta.param_schemas
+        if not list.contains(names, pair.0)
+            params = list.push(params, oapidoc.parameter(pair.0, OapiInQuery, pair.1))
+    OapiOperation { method: meta.method,
+                    operation_id: meta.operation_id,
+                    summary: meta.summary,
+                    description: meta.description,
+                    tags: meta.tags[:],
+                    parameters: params,
+                    request_body: meta.request_body,
+                    responses: meta.responses[:],
+                    security: [],
+                    has_own_security: false,
+                    deprecated: meta.deprecated }
+
+// The path item one route implies, and everything that went wrong
+// deriving it.
+//
+// Every method the route answers becomes an operation, described or
+// not: a table is executed and its methods are facts, so a method with
+// no meta is an operation with one `default` response and no
+// description rather than an operation that is left out.  That is what
+// makes a derived document a valid document to run `drift` against
+// while a service is still describing its endpoints one at a time.
+//
+// `OapiRouteNoMeta` is therefore per ROUTE and not per method — it
+// says the route has no meta at all, which is why it carries no method
+// name — and a route with a meta for one method and none for another
+// is not reported, because there is nothing wrong with it.
+fn item_for(t: routetree.RouteTree, id: Int, pattern: Str, template: Str,
+            metas: [OapiRouteMeta]) -> (oapidoc.OapiPathItem, [OapiRouteProblem])
+    var ops: [oapidoc.OapiOperation] = []
+    var problems: [OapiRouteProblem] = []
+    var described = false
+    for name in routepat.method_names(routetree.methods_of(t, id))
+        match oapidoc.method_named(name)
+            None    =>
+                problems = list.push(problems, OapiRouteOddMethod(pattern, name))
+            Some(m) =>
+                var meta = empty_meta(id, m)
+                match meta_for(metas, id, m)
+                    Some(found) =>
+                        described = true
+                        meta = found
+                    None        => ()
+                ops = list.push(ops, operation_from(meta, template))
+    if not described
+        problems = list.push(problems, OapiRouteNoMeta(pattern, id))
+    let item = OapiPathItem { path_template: template,
+                              summary: "",
+                              description: "",
+                              parameters: [],
+                              operations: ops }
+    (item, problems)
+
+// ── Drift ────────────────────────────────────────────────────────────
+//
+// Every `OapiDrift` names a method the way a DOCUMENT spells it, which
+// is the lowercase spelling `oapidoc.method_name` and this package's
+// own method enum already use — including the one taken from the route
+// table, so that the two sides of a disagreement can be read side by
+// side.
+
+// The names two method lists have in common.
+fn common_names(a: [Str], b: [Str]) -> [Str]
+    var out: [Str] = []
+    for x in a
+        if list.contains(b, x)
+            out = list.push(out, x)
+    out
+
+// Whether a document and a table have the path but no method in common.
+//
+// A document path with no operations at all is not this: it disagrees
+// about nothing, because it says nothing.
+fn paths_disagree(table_methods: [Str], doc_methods: [Str]) -> Bool
+    not list.is_empty(doc_methods) and list.is_empty(common_names(table_methods, doc_methods))
+
+// A router method set's names, lowercased.
+fn lower_names(names: [Str]) -> [Str]
+    let out: [Str] = list.map(names, n => str.lower(n))
+    out
+
+// The methods a document gives a path, once each.
+fn documented_methods(doc: oapidoc.OapiDoc, template: Str) -> [Str]
+    var out: [Str] = []
+    for item in doc.paths
+        if item.path_template == template
+            for op in item.operations
+                let name = oapidoc.method_name(op.method)
+                if not list.contains(out, name)
+                    out = list.push(out, name)
+    out
+
+// The path parameter names a document gives one operation, merged with
+// its path item's, which is the list the specification says an
+// operation has.
+fn documented_path_params(doc: oapidoc.OapiDoc, template: Str, method_lower: Str) -> [Str]
+    var out: [Str] = []
+    for item in doc.paths
+        if item.path_template == template
+            for op in item.operations
+                if oapidoc.method_name(op.method) == method_lower
+                    for p in oapidoc.parameters_of(item, op)
+                        if p.location == OapiInPath and not list.contains(out, p.name)
+                            out = list.push(out, p.name)
+    out
+
+// The path parameters two descriptions of one operation disagree about,
+// in both directions: one the template names and no parameter declares,
+// and one that is declared and the template does not name.
+fn param_drift(template: Str, method_lower: Str, table_names: [Str],
+               doc_names: [Str]) -> [OapiDrift]
+    var out: [OapiDrift] = []
+    for name in table_names
+        if not list.contains(doc_names, name)
+            out = list.push(out, OapiDriftParams(template, method_lower, name))
+    for name in doc_names
+        if not list.contains(table_names, name)
+            out = list.push(out, OapiDriftParams(template, method_lower, name))
+    out
+
+// Every template the table can answer at.
+fn described_templates(t: routetree.RouteTree) -> [Str]
+    var out: [Str] = []
+    for id in routetree.route_ids(t)
+        match routetree.pattern_of(t, id)
+            // cov: skip — unreachable: `id` came from `routetree.route_ids`, so the tree holds it; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+            None          => ()
+            Some(pattern) =>
+                match path_template(pattern)
+                    None           => ()
+                    Some(template) =>
+                        if not list.contains(out, template)
+                            out = list.push(out, template)
+    out
+
 // The OpenAPI spelling of a router-nv pattern.
 //
 // `/users/:id` becomes `/users/{id}`. Answers `None` for a pattern
@@ -118,7 +341,9 @@ pub enum OapiDrift
 //         None    => println("no OpenAPI spelling")
 // ```
 pub fn path_template(pattern: Str) -> ?Str []
-    todo("openapi-nv.oapiroute.path_template")
+    match routepat.parse_pattern(pattern)
+        Err(_) => None
+        Ok(p)  => template_of(p)
 
 // The router-nv spelling of an OpenAPI path template.
 //
@@ -127,7 +352,19 @@ pub fn path_template(pattern: Str) -> ?Str []
 // a mock server, a contract test — and for `drift`, which compares in
 // whichever direction has fewer conversions.
 pub fn route_pattern(path_template: Str) -> Str []
-    todo("openapi-nv.oapiroute.route_pattern")
+    var out = ""
+    var i = 0
+    let n = str.len(path_template)
+    while i < n
+        let c = str.slice(path_template, i, i + 1)
+        if c == "{"
+            let close = str.index_from(path_template, "}", i + 1) ?? n
+            out = "${out}${coloned(str.slice(path_template, i + 1, close))}"
+            i = close + 1
+        else
+            out = "${out}${c}"
+            i = i + 1
+    out
 
 // A document derived from a route table and the caller's meta.
 //
@@ -139,7 +376,11 @@ pub fn route_pattern(path_template: Str) -> Str []
 // short.
 pub fn from_routes(t: routetree.RouteTree, title: Str, version: Str,
                    metas: [OapiRouteMeta]) -> (oapidoc.OapiDoc, [OapiRouteProblem]) []
-    todo("openapi-nv.oapiroute.from_routes")
+    let pair = path_items(t, metas)
+    var doc = oapidoc.document(title, version)
+    for item in pair.0
+        doc = oapidoc.with_path(doc, item)
+    (doc, pair.1)
 
 // The path items a route table implies, without a whole document.
 //
@@ -149,7 +390,28 @@ pub fn from_routes(t: routetree.RouteTree, title: Str, version: Str,
 // every build.
 pub fn path_items(t: routetree.RouteTree,
                   metas: [OapiRouteMeta]) -> ([oapidoc.OapiPathItem], [OapiRouteProblem]) []
-    todo("openapi-nv.oapiroute.path_items")
+    var items: [oapidoc.OapiPathItem] = []
+    var problems: [OapiRouteProblem] = []
+    var seen: [(Str, Int)] = []
+    for id in routetree.route_ids(t)
+        match routetree.pattern_of(t, id)
+            // cov: skip — unreachable: the same: every id here came from the tree; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+            None          => ()
+            Some(pattern) =>
+                match path_template(pattern)
+                    None           =>
+                        problems = list.push(problems, OapiRouteCatchAll(pattern, id))
+                    Some(template) =>
+                        match template_seen(seen, template)
+                            Some(first) =>
+                                problems = list.push(problems,
+                                    OapiRouteTemplateClash(template, first, id))
+                            None        =>
+                                seen = list.push(seen, (template, id))
+                                let born = item_for(t, id, pattern, template, metas)
+                                items = list.push(items, born.0)
+                                problems = list.concat(problems, born.1)
+    (items, problems)
 
 // What a document and a route table disagree about.
 //
@@ -161,7 +423,45 @@ pub fn path_items(t: routetree.RouteTree,
 // and the code say the same thing, checked by a machine rather than by
 // a reviewer remembering.
 pub fn drift(doc: oapidoc.OapiDoc, t: routetree.RouteTree) -> [OapiDrift] []
-    todo("openapi-nv.oapiroute.drift")
+    var out: [OapiDrift] = []
+    // The table, against the document.
+    for id in routetree.route_ids(t)
+        match routetree.pattern_of(t, id)
+            // cov: skip — unreachable: the same: every id here came from the tree; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+            None          => ()
+            Some(pattern) =>
+                match path_template(pattern)
+                    None           =>
+                        out = list.push(out, OapiDriftUnspellable(pattern))
+                    Some(template) =>
+                        let table_methods = lower_names(routepat.method_names(routetree.methods_of(t, id)))
+                        let doc_methods = documented_methods(doc, template)
+                        if paths_disagree(table_methods, doc_methods)
+                            out = list.push(out, OapiDriftMethods(template,
+                                                                  str.join(table_methods, ", "),
+                                                                  str.join(doc_methods, ", ")))
+                        else
+                            for m in table_methods
+                                if not list.contains(doc_methods, m)
+                                    out = list.push(out, OapiDriftUndocumented(template, m))
+                            for m in doc_methods
+                                if not list.contains(table_methods, m)
+                                    out = list.push(out, OapiDriftUnreachable(template, m))
+                            for m in table_methods
+                                if list.contains(doc_methods, m)
+                                    for d in param_drift(template, m,
+                                                         oapidoc.template_params(template),
+                                                         documented_path_params(doc, template, m))
+                                        out = list.push(out, d)
+    // The document, against the table: an operation at a template the
+    // table cannot answer at at all.  A template the table DOES have is
+    // compared above, method by method, so nothing is reported twice.
+    for item in doc.paths
+        if not list.contains(described_templates(t), item.path_template)
+            for op in item.operations
+                out = list.push(out, OapiDriftUnreachable(item.path_template,
+                                                          oapidoc.method_name(op.method)))
+    out
 
 // A route table built from a document.
 //
@@ -170,7 +470,26 @@ pub fn drift(doc: oapidoc.OapiDoc, t: routetree.RouteTree) -> [OapiDrift] []
 // go. Answers the table and the templates that could not be converted.
 pub fn to_routes(doc: oapidoc.OapiDoc,
                  policy: routepat.RoutePolicy) -> (routetree.RouteTree, [Str]) []
-    todo("openapi-nv.oapiroute.to_routes")
+    var t = routetree.tree(policy)
+    var unconverted: [Str] = []
+    var next_id = 1
+    for item in doc.paths
+        let pattern = route_pattern(item.path_template)
+        match routepat.parse_pattern(pattern)
+            Err(_) =>
+                unconverted = list.push(unconverted, item.path_template)
+            Ok(p)  =>
+                var methods = routepat.methods_none()
+                for op in item.operations
+                    methods = routepat.with_method_name(methods,
+                                                        str.upper(oapidoc.method_name(op.method)))
+                match routetree.insert_parsed(t, p, methods, next_id)
+                    Ok(grown) =>
+                        t = grown
+                        next_id = next_id + 1
+                    Err(_)    =>
+                        unconverted = list.push(unconverted, item.path_template)
+    (t, unconverted)
 
 // Meta for a route with nothing filled in but the method.
 //
@@ -179,12 +498,22 @@ pub fn to_routes(doc: oapidoc.OapiDoc,
 // `default` with an empty description, which is the minimum a document
 // checks with.
 pub fn empty_meta(route_id: Int, method: oapidoc.OapiMethod) -> OapiRouteMeta []
-    todo("openapi-nv.oapiroute.empty_meta")
+    let r = oapidoc.response("default", "")
+    OapiRouteMeta { route_id: route_id,
+                    method: method,
+                    operation_id: "",
+                    summary: "",
+                    description: "",
+                    tags: [],
+                    request_body: None,
+                    responses: [r],
+                    param_schemas: [],
+                    deprecated: false }
 
 // The meta for a route id and method, or `None`.
 pub fn find_meta(metas: [OapiRouteMeta], route_id: Int,
                  method: oapidoc.OapiMethod) -> ?OapiRouteMeta []
-    todo("openapi-nv.oapiroute.find_meta")
+    meta_for(metas, route_id, method)
 
 // Whether a router-nv pattern has an OpenAPI spelling at all.
 //
@@ -192,4 +521,4 @@ pub fn find_meta(metas: [OapiRouteMeta], route_id: Int,
 // where it is registered rather than at the build that tried to
 // describe it.
 pub fn is_describable(pattern: Str) -> Bool []
-    todo("openapi-nv.oapiroute.is_describable")
+    path_template(pattern) != None

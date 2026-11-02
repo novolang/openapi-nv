@@ -11,12 +11,6 @@ hand or derived from a route table, rendered to and read from JSON,
 compiled into a request validator, and compared with an earlier version
 to say what breaks.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is
-declared with its full signature, but every body is a `todo()` that
-panics when called. The package is published so its design can be
-reviewed and depended on before it is implemented. Version 0.1.0 will
-be the first working release.
-
 ## What an OpenAPI document is
 
 The document's **paths object** maps a **path template**, such as
@@ -88,10 +82,7 @@ fn main() [io]
     println(oapijson.to_json_text(doc))
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: openapi-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`.
 
 ## What the package contains
 
@@ -273,8 +264,9 @@ the shape of a type.
 ## Tests
 
 ```bash
-novo test tests/oapidoc_tests.nv     # the document, the merge rules, the JSON round trip
-novo test tests/oapiroute_tests.nv   # the derivation, drift, validation and the diff
+novo test tests/oapidoc_tests.nv          # the document, the merge rules, the JSON round trip
+novo test tests/oapiroute_tests.nv        # the derivation, drift, validation and the diff
+novo test tests/openapi_nv_edge_tests.nv  # the corners: pointer escaping, ref cycles, status keys
 ```
 
 The normative source is the OpenAPI Specification 3.1.1, with JSON
@@ -290,36 +282,6 @@ what a document says: a path item's parameters merging into an
 operation's, an empty `security` on an operation meaning public rather
 than absent, a 3.0 document refused rather than read as 3.1, and the
 `x-` members surviving a round trip in order.
-
-The tests compile today and fail at run, each on the
-`not implemented: openapi-nv.<module>.<fn>` panic that is its body.
-That is the expected state of an interface release. They turn green one
-at a time as bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| Every `pub struct` and `pub enum` in the five modules | the types are declared |
-| `oapidoc.document`, `.with_server`, `.with_path`, `.with_component_schema`, `.with_tag` | no |
-| `oapidoc.path_item`, `.with_operation`, `.operation`, `.response`, `.with_content`, `.parameter` | no |
-| `oapidoc.find_operation`, `.operations`, `.parameters_of`, `.security_of`, `.template_params` | no |
-| `oapidoc.external_refs`, `.dangling_refs`, `.resolve_local`, `.check` | no |
-| `oapidoc.method_name`, `.method_named`, `.param_in_name`, `.default_style`, `.default_explode` | no |
-| `oapidoc.OapiError.message` | no |
-| `oapijson.to_json`, `.to_json_text`, `.to_json_pretty` | no |
-| `oapijson.from_json`, `.from_json_text`, `.from_json_lenient` | no |
-| `oapijson.looks_like_document`, `.declared_version`, `.supported_versions` | no |
-| `oapijson.schema_ref_json`, `.schema_ref_of` | no |
-| `oapiroute.path_template`, `.route_pattern`, `.is_describable` | no |
-| `oapiroute.from_routes`, `.path_items`, `.drift`, `.to_routes` | no |
-| `oapiroute.empty_meta`, `.find_meta` | no |
-| `oapivalid.compile`, `.validate_request`, `.validate_request_parts`, `.validate_response` | no |
-| `oapivalid.operation_pointer`, `.security_present`, `.content_type_for` | no |
-| `oapivalid.failures_in`, `.failures_json`, `.failure_text`, `.failure_in_name` | no |
-| `oapivalid.decode_param`, `.encode_param` | no |
-| `oapidiff.diff`, `.is_breaking`, `.breaking`, `.is_compatible` | no |
-| `oapidiff.change_text`, `.change_pointer`, `.changes_json`, `.suggested_bump`, `.schema_eq` | no |
 
 ## Licence
 

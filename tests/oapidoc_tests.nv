@@ -1,9 +1,6 @@
 // oapidoc_tests.nv — the document as a value, and reading it back out
 // of JSON.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: openapi-nv.<module>.<fn>`.
-//
 // THE CASES ARE THE ONES OPENAPI TOOLING GETS WRONG.  A path item's
 // parameters merging into an operation's; an empty `security` on an
 // operation meaning public rather than absent; a 3.0 document read as
@@ -106,7 +103,7 @@ fn test_an_empty_security_override_is_not_an_absent_one() [io]
     let op = oapidoc.operation(OapiGet, "health", ok_response())
 
     test.case("an operation with no override inherits the document's")
-    test.assert(op.has_own_security == false)
+    test.assert(not op.has_own_security)
 
     test.case("and one with an empty override is public")
     let public_op = OapiOperation { method: op.method, operation_id: op.operation_id,
@@ -158,7 +155,7 @@ fn test_the_defaults_differ_by_location_which_is_why_they_are_published() [io]
 
     test.case("`form` explodes and nothing else does, which is why `?tags=a&tags=b` is the default")
     test.assert(oapidoc.default_explode(OapiStyleForm))
-    test.assert(oapidoc.default_explode(OapiStyleSimple) == false)
+    test.assert(not oapidoc.default_explode(OapiStyleSimple))
 
     test.case("the method and location names are the document's own spellings")
     test.assert(oapidoc.method_name(OapiGet) == "get")
@@ -239,7 +236,7 @@ fn test_a_30_document_is_refused_rather_than_partly_read() [io]
     test.assert(oapijson.supported_versions() == ["3.1.0", "3.1.1"])
 
     test.case("something that is not a document at all is a different answer")
-    test.assert(oapijson.looks_like_document(json.string("hello")) == false)
+    test.assert(not oapijson.looks_like_document(json.string("hello")))
 
 @test
 fn test_the_lenient_parser_collects_rather_than_stopping() [io]

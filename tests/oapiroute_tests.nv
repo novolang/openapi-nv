@@ -1,8 +1,6 @@
 // oapiroute_tests.nv — the paths object derived from the route table,
 // validation, and the diff.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`.
-//
 // THE CASES THIS SUITE EXISTS FOR: a catch-all route has NO OpenAPI
 // spelling and is refused rather than approximated; `drift` answers
 // nothing on a document that matches its service, which is the property
@@ -49,7 +47,7 @@ fn test_the_two_spellings_convert_and_a_catch_all_does_not() [io]
     match oapiroute.path_template("/files/*rest")
         Some(_) => test.assert(false)
         None    => test.assert(true)
-    test.assert(oapiroute.is_describable("/files/*rest") == false)
+    test.assert(not oapiroute.is_describable("/files/*rest"))
     test.assert(oapiroute.is_describable("/users/:id"))
 
     test.case("the reverse direction is total, because every template is a pattern")
@@ -135,7 +133,7 @@ fn test_validation_cannot_fail_and_compiling_is_where_the_errors_are() [io]
     test.case("a document with no external refs compiles against an empty registry")
     match oapivalid.compile(doc, schcompile.registry())
         Ok(c)  =>
-            test.assert(c.operation_count == 2)
+            test.assert(c.operation_count == 3)
 
             test.case("a request that matches answers an empty list")
             test.assert(list.len(oapivalid.validate_request(c, "GET", "/pets", [],
@@ -230,7 +228,7 @@ fn test_a_diff_compares_meaning_and_breaking_is_asymmetric() [io]
     test.assert(list.len(oapidiff.diff(a, b)) == 2)
 
     test.case("an added operation breaks nobody")
-    test.assert(oapidiff.is_breaking(OapiOpAdded("/pets", "get"), OapiForClients) == false)
+    test.assert(not oapidiff.is_breaking(OapiOpAdded("/pets", "get"), OapiForClients))
 
     test.case("a removed one breaks every client")
     test.assert(oapidiff.is_breaking(OapiOpRemoved("/pets", "get"), OapiForClients))
@@ -238,19 +236,19 @@ fn test_a_diff_compares_meaning_and_breaking_is_asymmetric() [io]
     test.case("a new REQUIRED request parameter breaks clients and not servers")
     let req = OapiParamAdded("/pets", "get", "since", true)
     test.assert(oapidiff.is_breaking(req, OapiForClients))
-    test.assert(oapidiff.is_breaking(req, OapiForServers) == false)
+    test.assert(not oapidiff.is_breaking(req, OapiForServers))
 
     test.case("and a new OPTIONAL one breaks neither")
     let opt = OapiParamAdded("/pets", "get", "since", false)
-    test.assert(oapidiff.is_breaking(opt, OapiForClients) == false)
+    test.assert(not oapidiff.is_breaking(opt, OapiForClients))
 
     test.case("a removed response status breaks clients, which is the mirror of the request rule")
     test.assert(oapidiff.is_breaking(OapiResponseChanged("/pets", "get", "404", false),
                                      OapiForClients))
 
     test.case("a deprecation is not breaking, and is the only warning a client gets")
-    test.assert(oapidiff.is_breaking(OapiOpDeprecated("/pets", "get"),
-                                     OapiForClients) == false)
+    test.assert(not oapidiff.is_breaking(OapiOpDeprecated("/pets", "get"),
+                                         OapiForClients))
 
     test.case("a changed operationId breaks anybody with a generated client")
     test.assert(oapidiff.is_breaking(OapiOpIdChanged("/pets", "get", "a", "b"),

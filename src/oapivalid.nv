@@ -1,7 +1,5 @@
 // oapivalid.nv — a request against its operation, as arithmetic.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // **VALIDATION CANNOT FAIL, AND THAT IS THE DESIGN.**
 // `validate_request` answers a list and never a `Result`.  A request
 // that does not match its operation is THE ANSWER — it is a 400 with a
@@ -41,8 +39,13 @@
 // ever need to agree about a `+json` suffix.
 
 use std.json
+use std.list
+use std.str
+use std.url
 use oapidoc
+use oapijson
 use schcompile
+use schvalidate
 
 // A document with every schema compiled: a value a service keeps.
 pub struct OapiCompiled
@@ -62,6 +65,24 @@ pub struct OapiCompiled
     // caller asked schema-nv to assert formats — and a service that
     // believed otherwise has an input validator that validates nothing.
     has_annotation_formats: Bool
+    // The document, kept.
+    //
+    // Every function below needs it: which operation a path and method
+    // reach, which response a status selects, which security schemes an
+    // operation requires.  A compiled value that did not carry it would
+    // make each of them a second argument, and a caller could hand one
+    // that does not match the schemas that were compiled.
+    doc: oapidoc.OapiDoc
+    // The document as JSON, which is what every pointer in a failure is
+    // a pointer INTO.  Carried rather than recomputed because a
+    // `schema_location` a caller cannot resolve in the value it holds is
+    // a string and not a place.
+    root: JsonValueH
+    // The compiled schema at each position that holds one, by the JSON
+    // Pointer that names it.  One entry per position: two operations
+    // whose schema is the same `$ref` SHARE the compiled value, which is
+    // what `schema_count` counts.
+    schemas: [(Str, schcompile.SchSchema)]
 
 // Where in a request a failure was found.
 pub enum OapiFailureIn
@@ -102,6 +123,1120 @@ pub struct OapiFailure
     // What was expected, in one line.
     message: Str
 
+// ── Pointers ──
+//
+// Every place this module names is a JSON Pointer into the document as
+// `oapijson.to_json` renders it — the rendering `oapidoc` resolves its
+// own `$ref`s against, so there is no second spelling of "where" for
+// the two modules to disagree about.  A failure's `schema_location` is
+// such a pointer, so a caller can resolve it in `root` and read the
+// rule that refused the request.
+
+// One reference token, escaped as RFC 6901 says.
+fn escape_segment(seg: Str) -> Str
+    str.replace(str.replace(seg, "~", "~0"), "/", "~1")
+
+// One reference token, unescaped.
+fn unescape_segment(seg: Str) -> Str
+    str.replace(str.replace(seg, "~1", "/"), "~0", "~")
+
+// A pointer's reference tokens.
+fn pointer_segments(pointer: Str) -> [Str]
+    var out: [Str] = []
+    var i = 0
+    for raw in str.split(pointer, "/")
+        if i > 0
+            out = list.push(out, unescape_segment(raw))
+        i = i + 1
+    out
+
+// One step of a pointer into a value: a member first, then an item.
+//
+// The member comes first so that a path template such as `/v1/0` reads
+// as the key it is rather than as an index into something.
+fn step(v: JsonValueH, seg: Str) -> ?JsonValueH
+    match json.get(v, seg)
+        Some(member) => Some(member)
+        None         =>
+            match str.to_int(seg)
+                Some(i) => json.index(v, i)
+                None    => None
+
+// The value a pointer names, or `None` when nothing is there.
+fn value_at(v: JsonValueH, pointer: Str) -> ?JsonValueH
+    var cur = v
+    for seg in pointer_segments(pointer)
+        match step(cur, seg)
+            None    =>
+                return None
+            Some(n) =>
+                cur = n
+    Some(cur)
+
+// A string member of the document value, or `""`.
+fn text_at(root: JsonValueH, pointer: Str) -> Str
+    let v = value_at(root, pointer)
+    if v == None
+        // cov: skip — unreachable: the root walked here is this package's own rendering, and `param_value` writes `name` for every parameter; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+        return ""
+    json.to_str(v ?? json.null()) ?? ""
+
+// The pointer to one path item.
+fn path_item_pointer_at(template: Str) -> Str
+    "/paths/${escape_segment(template)}"
+
+// The pointer to one operation.
+fn operation_pointer_at(template: Str, method_lower: Str) -> Str
+    "${path_item_pointer_at(template)}/${method_lower}"
+
+// The pointer a value's own `$ref` member names, when that reference is
+// to this document: `#/a/b` answers `/a/b`, and a URI naming another
+// document answers `None`, because this package holds one document.
+fn local_ref_target(v: JsonValueH) -> ?Str
+    match json.get_str(v, "\$ref")
+        None       => None
+        Some(what) =>
+            if str.starts_with(what, "#")
+                Some(str.slice(what, 1, str.len(what)))
+            else
+                None
+
+// A `$ref` to this document and nothing else, as the pointer it names.
+fn bare_ref(v: JsonValueH) -> ?Str
+    if list.len(json.keys(v)) != 1
+        return None
+    local_ref_target(v)
+
+// The schema a position is really about.
+//
+// A position whose value is nothing but a local `$ref` is the schema
+// that reference names, and keying it that way is how two operations
+// that share a component share one compiled schema rather than
+// compiling the same one twice.
+fn canonical_key(root: JsonValueH, pointer: Str) -> Str
+    match value_at(root, pointer)
+        // cov: skip — unreachable: every pointer handed here is a position `schema_pointers` found, or a bare local `$ref` target `check` has already resolved; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+        None    => pointer
+        Some(v) =>
+            match bare_ref(v)
+                Some(target) => target
+                None         => pointer
+
+// The compiled schema held under a key, or `None`.
+fn schema_by_key(held: [(Str, schcompile.SchSchema)], key: Str) -> ?schcompile.SchSchema
+    for pair in held
+        if pair.0 == key
+            return Some(pair.1)
+    None
+
+// The compiled schema at a position, or `None` when the position has
+// none.
+//
+// A parameter with `OapiSchemaAbsent` renders as an empty schema, which
+// constrains nothing and so fails nothing — the specification's rule
+// that a parameter with no schema is unconstrained, arrived at by not
+// special-casing it.
+//
+// The lookup goes through `canonical_key` because that is the key
+// `compile` filed the schema under: a position holding nothing but a
+// `$ref` is filed under its TARGET. Looking one up by the position it
+// was written at answered `None` for every `$ref` in the document, so a
+// body or a response whose schema was a reference validated as nothing
+// at all — a validator that passes whatever it cannot find.
+fn schema_at(c: OapiCompiled, pointer: Str) -> ?schcompile.SchSchema
+    schema_by_key(c.schemas, canonical_key(c.root, pointer))
+
+// A pointer as the fragment of a URI reference.
+//
+// A JSON Pointer is not a URI fragment as it stands: a path template
+// such as `/pets/{petId}` puts braces in the pointer, and a raw `{` is
+// not a URI character — schema-nv refuses a `$ref` carrying one, so an
+// inline schema under a templated path made the whole document
+// uncompilable. Every byte outside the URI character set is
+// percent-encoded, `%` included so that a literal one survives the round
+// trip, and schema-nv percent-decodes the fragment before walking it.
+fn uri_fragment(pointer: Str) -> Str
+    var out = ""
+    for i in 0..str.len(pointer)
+        let b = str.byte_at_or(pointer, i, 0)
+        if uri_byte_ok(b)
+            out = out + str.from_byte(b)
+        else
+            out = "${out}%${hex_of(b / 16)}${hex_of(b % 16)}"
+    out
+
+// Whether a byte may stand as itself in a URI reference.
+//
+// The unreserved and reserved sets of RFC 3986 together with anything
+// above ASCII: a byte above 127 is half of a UTF-8 character, and
+// leaving it as itself is what keeps a component name with a non-ASCII
+// character readable in the reference.
+fn uri_byte_ok(b: Int) -> Bool
+    if b > 127
+        return true
+    if b >= 'a' and b <= 'z'
+        return true
+    if b >= 'A' and b <= 'Z'
+        return true
+    if b >= '0' and b <= '9'
+        return true
+    if b == '-' or b == '.' or b == '_' or b == '~'
+        return true
+    if b == ':' or b == '/' or b == '?' or b == '#' or b == '[' or b == ']' or b == '@'
+        return true
+    if b == '!' or b == '$' or b == '&' or b == '\'' or b == '(' or b == ')'
+        return true
+    if b == '*' or b == '+' or b == ',' or b == ';' or b == '='
+        return true
+    false
+
+// One hexadecimal digit, upper case.
+fn hex_of(n: Int) -> Str
+    str.slice("0123456789ABCDEF", n, n + 1)
+
+// A schema that checks whatever is at a position of a registered
+// document.
+//
+// The only way to compile a SUBSCHEMA with schema-nv: it compiles a
+// whole document and resolves `#/...` against the document it was
+// handed, so the position is named by a reference into the document
+// registered under `uri` rather than by a copy of what is there.
+fn ref_wrapper(uri: Str, pointer: Str) -> JsonValueH
+    let reference = "${uri}#${uri_fragment(pointer)}"
+    json.object([("\$ref", json.string(reference))])
+
+// Where a schema-nv keyword really is, in the document.
+//
+// `kloc` is the path schema-nv took to the keyword inside the schema it
+// compiled — the one `ref_wrapper` handed it — so its first step is
+// this module's own `$ref` in front of the position's target, and the
+// keyword lives under the target, not under the position.
+//
+// Every `$ref` step AFTER that one is a schema the document reached by
+// reference, and the keyword lives in the component the chain ends at: a
+// response whose schema is `$ref: RefPet` where `RefPet` is `$ref: Pet`
+// writes its `required` in Pet, and `/components/schemas/RefPet/required`
+// is a member no component has. The chain is followed through the
+// document rather than assumed to be one hop deep, and each hop goes
+// through `canonical_key`, so a component whose name holds a slash or a
+// tilde is followed too. The walk is bounded by the length of the
+// keyword path, so a cycle in the document — which `oapidoc.check` and
+// schema-nv have both already vetted — is not a way to hang here.
+//
+// A `$ref` is followed whether or not it stands ALONE, which 3.1 allows
+// both ways: schema-nv follows the reference of a schema that also
+// writes members of its own, so a `keyword_location` that stopped at
+// such a component would leave `$ref` in a pointer that then names a
+// string rather than a place.
+//
+// A step that cannot be followed — a `$ref` to a URI this document does
+// not hold — ends the walk at the position the reference is WRITTEN at,
+// which is the one place in this document the reader can go and look.
+fn keyword_location(c: OapiCompiled, pointer: Str, kloc: Str) -> Str
+    var rest = kloc
+    if str.starts_with(rest, "/\$ref")
+        rest = str.slice(rest, 5, str.len(rest))
+    var at = canonical_key(c.root, pointer)
+    while str.starts_with(rest, "/\$ref")
+        match ref_step(c.root, at)
+            None       =>
+                return at
+            Some(next) =>
+                if next == at
+                    // cov: skip — unreachable: this is a `$ref` naming itself, which `check` refuses as a cycle; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+                    return at
+                at = canonical_key(c.root, next)
+                rest = str.slice(rest, 5, str.len(rest))
+    "${at}${rest}"
+
+// The pointer the `$ref` member of the value at a position names, or
+// `None` when there is no member, or it names another document.
+fn ref_step(root: JsonValueH, at: Str) -> ?Str
+    match value_at(root, at)
+        // cov: skip — unreachable: `at` is a position `schema_pointers` found, or a `$ref` target `check` has resolved; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+        None    => None
+        Some(v) => local_ref_target(v)
+
+// A member whose value is an INSTANCE and never a schema, so that a
+// walk for schemas does not descend into an example and read one as a
+// schema.
+fn instance_member(key: Str) -> Bool
+    key == "example" or key == "examples" or key == "default" or key == "enum" or key == "const"
+
+// Every position in the document that holds a schema: every member
+// called `schema` — the key `param_value`, `header_value` and
+// `media_type_value` write one under — and every member of
+// `components.schemas`, which IS a schema rather than an object with
+// one.
+//
+// Found by walking the rendering rather than by building pointers from
+// the typed document, because a pointer this cannot get wrong is worth
+// more than an enumeration a reader has to check member by member.
+//
+// The members are walked with `json.keys`, and an ARRAY has no keys —
+// so the elements are walked separately, with the index a pointer needs.
+// Without that second walk a parameter's schema was never among the
+// positions at all: `parameters` is an array, so every schema written
+// in one was left uncompiled and a parameter that declared a `minimum`,
+// an `enum` or a `format` was checked for its type by `decode_param`
+// and for nothing else, while `has_annotation_formats` answered `false`
+// for a document whose only `format` was a parameter's.
+fn schema_pointers(v: JsonValueH, at: Str, in_components: Bool) -> [Str]
+    var out: [Str] = []
+    for key in json.keys(v)
+        let here = "${at}/${escape_segment(key)}"
+        match step(v, key)
+            // cov: skip — unreachable: `key` came from `json.keys(v)`, so `step` answers it; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+            None         => ()
+            Some(member) =>
+                if instance_member(key)
+                    ()
+                else
+                    if key == "schema"
+                        out = list.push(out, here)
+                    else
+                        if key == "schemas" and in_components
+                            out = list.concat(out,
+                                list.map(json.keys(member), name => "${here}/${escape_segment(name)}"))
+                        else
+                            out = list.concat(out, schema_pointers(member, here, key == "components"))
+    var i = 0
+    let n = json.len(v) ?? 0
+    while i < n
+        match json.index(v, i)
+            None          => ()
+            Some(element) =>
+                out = list.concat(out, schema_pointers(element, "${at}/${string_of_int(i)}", false))
+        i = i + 1
+    out
+
+// Whether a value has a member with this key, at any depth.
+fn has_key(v: JsonValueH, want: Str) -> Bool
+    if list.contains(json.keys(v), want)
+        return true
+    for key in json.keys(v)
+        let member = json.get(v, key)
+        if member != None
+            if has_key(member ?? json.null(), want)
+                return true
+    var i = 0
+    let n = json.len(v) ?? 0
+    while i < n
+        if has_key(json.index(v, i) ?? json.null(), want)
+            return true
+        i = i + 1
+    false
+
+// Whether any schema at a position uses a `format`, which with the
+// default options schema-nv treats as an annotation rather than an
+// assertion.
+fn uses_format(positions: [Str], root: JsonValueH) -> Bool
+    for p in positions
+        let v = value_at(root, p)
+        if v != None
+            if has_key(v ?? json.null(), "format")
+                return true
+    false
+
+// ── Failures ──
+
+// One failure from its parts.
+fn failure(location: OapiFailureIn, name: Str, instance_location: Str, schema_location: Str,
+           message: Str) -> OapiFailure
+    OapiFailure { location: location,
+                  name: name,
+                  instance_location: instance_location,
+                  schema_location: schema_location,
+                  message: message }
+
+// Where in a request a parameter is carried.
+fn in_of(location: oapidoc.OapiParamIn) -> OapiFailureIn
+    match location
+        OapiInPath   => OapiFailPath
+        OapiInQuery  => OapiFailQuery
+        OapiInHeader => OapiFailHeader
+        OapiInCookie => OapiFailCookie
+
+// One failure as a member of `failures_json`'s `errors`.
+fn failure_json(f: OapiFailure) -> JsonValueH
+    json.object([("location", json.string(failure_in_name(f.location))),
+                 ("name", json.string(f.name)),
+                 ("instance_location", json.string(f.instance_location)),
+                 ("schema_location", json.string(f.schema_location)),
+                 ("message", json.string(f.message))])
+
+// ── Matching a request to an operation ──
+
+// A path's segments, without the leading empty one every path has.
+fn split_segments(path: Str) -> [Str]
+    var out: [Str] = []
+    var i = 0
+    for raw in str.split(path, "/")
+        if i > 0
+            out = list.push(out, raw)
+        i = i + 1
+    out
+
+// The name a `{name}` segment declares.
+fn name_in(seg: Str) -> Str
+    str.slice(seg, 1, str.len(seg) - 1)
+
+// The values a request path gives a template's parameters, and whether
+// it is one at all.
+//
+// Compared segment by segment, with a `{name}` matching one whole
+// segment — for the same reason `oapidoc.check` refuses a path
+// parameter that could match more than one, which is that a template
+// that matches two paths is two templates.
+fn template_values(template: Str, path: Str) -> (Bool, [(Str, Str)])
+    let want = split_segments(template)
+    let got = split_segments(path)
+    var values: [(Str, Str)] = []
+    if list.len(want) != list.len(got)
+        return (false, values)
+    var ok = true
+    for i in 0..list.len(want)
+        let w = want[i]
+        if str.starts_with(w, "{")
+            if str.is_empty(got[i])
+                ok = false
+            else
+                values = list.push(values, (name_in(w), got[i]))
+        else
+            if w != got[i]
+                ok = false
+    (ok, values)
+
+// The path item a request path reaches, whether or not the method is
+// one it describes.
+fn path_item_index(doc: oapidoc.OapiDoc, path: Str) -> ?Int
+    var i = 0
+    for item in doc.paths
+        let matched = template_values(item.path_template, path)
+        if matched.0
+            return Some(i)
+        i = i + 1
+    None
+
+// The operation a request path and method reach: the path item's index,
+// the operation's index, and the values the path gave its parameters.
+fn operation_lookup(doc: oapidoc.OapiDoc, method: Str, path: Str) -> ?(Int, Int, [(Str, Str)])
+    var i = 0
+    for item in doc.paths
+        let matched = template_values(item.path_template, path)
+        if matched.0
+            var j = 0
+            for op in item.operations
+                if oapidoc.method_name(op.method) == str.lower(method)
+                    return Some((i, j, matched.1))
+                j = j + 1
+        i = i + 1
+    None
+
+// The pointer to the operation a lookup reached.
+fn pointer_of(doc: oapidoc.OapiDoc, hit: (Int, Int, [(Str, Str)])) -> Str
+    let item = doc.paths[hit.0]
+    let op = item.operations[hit.1]
+    operation_pointer_at(item.path_template, oapidoc.method_name(op.method))
+
+// The method names a path item describes, in the document's spelling.
+fn method_names_of(item: oapidoc.OapiPathItem) -> [Str]
+    let out: [Str] = list.map(item.operations, op => oapidoc.method_name(op.method))
+    out
+
+// Why a request reached no operation.
+fn reach_failure(doc: oapidoc.OapiDoc, method: Str, path: Str,
+                 location: OapiFailureIn) -> OapiFailure
+    match path_item_index(doc, path)
+        None    =>
+            failure(location, "", "", "", "no path template matches ${path}")
+        Some(i) =>
+            let described = str.join(method_names_of(doc.paths[i]), ", ")
+            failure(location, "", "", "",
+                    "${path} describes ${described} and not ${method}")
+
+// ── Parameters ──
+
+// The `type` a schema declares, or `""`.
+//
+// `""` also for a `$ref`, which names a schema this function cannot see
+// without the document — which is why decoding falls back to the
+// value's own shape for one, and why a `$ref` in a document that is
+// going to be validated is better written as a component with a type.
+fn schema_type(r: oapidoc.OapiSchemaRef) -> Str
+    match r
+        OapiSchemaInline(schema) => json.get_str(schema, "type") ?? ""
+        _                        => ""
+
+// A raw string as the JSON value a schema of this type validates
+// against, or `None` when it cannot be one.
+fn scalar(kind: Str, s: Str) -> ?JsonValueH
+    if kind == "string"
+        return Some(json.string(s))
+    if kind == "boolean"
+        if s == "true"
+            return Some(json.bool(true))
+        if s == "false"
+            return Some(json.bool(false))
+        return None
+    if kind == "integer"
+        match str.to_int(s)
+            Some(i) =>
+                return Some(json.int(i))
+            None    =>
+                return None
+    if kind == "number"
+        match str.to_float(s)
+            Some(f) =>
+                return Some(json.float(f))
+            None    =>
+                return None
+    Some(guess_value(s))
+
+// A raw string as the JSON value it looks like: a number, a boolean, or
+// the string itself.
+fn guess_value(s: Str) -> JsonValueH
+    match str.to_int(s)
+        Some(i) => json.int(i)
+        None    => guess_float(s)
+
+// The same, for a value that is not an integer.
+fn guess_float(s: Str) -> JsonValueH
+    match str.to_float(s)
+        Some(f) => json.float(f)
+        None    => guess_bool(s)
+
+// The same, for a value that is not a number.
+fn guess_bool(s: Str) -> JsonValueH
+    match str.to_bool(s)
+        Some(b) => json.bool(b)
+        None    => json.string(s)
+
+// A flat list of alternating keys and values as an object.
+fn flat_object(items: [Str]) -> ?JsonValueH
+    if list.len(items) % 2 != 0
+        return None
+    var pairs: [(Str, JsonValueH)] = []
+    var i = 0
+    while i + 1 < list.len(items)
+        pairs = list.push(pairs, (items[i], guess_value(items[i + 1])))
+        i = i + 2
+    Some(json.object(pairs))
+
+// `k=v` members as an object.
+fn decode_object(pairs_in: [Str]) -> ?JsonValueH
+    var pairs: [(Str, JsonValueH)] = []
+    for one in pairs_in
+        match str.index(one, "=")
+            // cov: skip — unreachable: the only caller passes items `all_pairs` has already checked for a `=`; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+            None     =>
+                return None
+            Some(at) =>
+                pairs = list.push(pairs, (str.slice(one, 0, at),
+                                          guess_value(str.slice(one, at + 1, str.len(one)))))
+    Some(json.object(pairs))
+
+// Whether every item of a value is a `k=v` member rather than a bare
+// value.
+fn all_pairs(items: [Str]) -> Bool
+    for one in items
+        if str.index(one, "=") == None
+            return false
+    true
+
+// An object out of the items of one value, in either of the two
+// spellings an object has: `k=v` members, or the alternating keys and
+// values a non-exploded style writes.
+fn object_items(items: [Str]) -> ?JsonValueH
+    if list.is_empty(items)
+        // cov: skip — unreachable: `decode_param` answers before this on an empty list, and mapping a non-empty one cannot empty it; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+        return None
+    if all_pairs(items)
+        return decode_object(items)
+    flat_object(items)
+
+// The separator a style writes between the items or the members of one
+// value.
+//
+// `form` with explode is the exception the whole style system turns on:
+// its items are not inside one raw value at all but arrive as a
+// repetition of the parameter's name, which is a query string's own
+// spelling and not this function's business.
+fn separator_for(p: oapidoc.OapiParam) -> Str
+    if p.style == OapiStyleSpaceDelimited
+        return " "
+    if p.style == OapiStylePipeDelimited
+        return "|"
+    if p.explode and p.style == OapiStyleLabel
+        return "."
+    if p.explode and p.style == OapiStyleMatrix
+        return ";"
+    ","
+
+// A matrix or label raw value with its style's prefix taken off:
+// `;id=7` becomes `7`, and `.7` becomes `7`.
+fn strip_param_prefix(p: oapidoc.OapiParam, one: Str) -> Str
+    if p.style == OapiStyleLabel
+        if str.starts_with(one, ".")
+            return str.slice(one, 1, str.len(one))
+        return one
+    let head = ";${p.name}="
+    if str.starts_with(one, head)
+        return str.slice(one, str.len(head), str.len(one))
+    one
+
+// One item of an exploded matrix value with the name a second and later
+// item carries taken off: `id=4` becomes `4`.
+//
+// The exploded array spells itself `;id=3;id=4`, so every item but the
+// first arrives with the name still on it, and an exploded object's
+// items never do.
+fn strip_item_name(p: oapidoc.OapiParam, one: Str) -> Str
+    let head = "${p.name}="
+    if str.starts_with(one, head)
+        return str.slice(one, str.len(head), str.len(one))
+    one
+
+// The items of a parameter's value, however its style packs them.
+//
+// Several spellings arrive for the same value and all of them decode:
+// `?tags=a,b` under `form`/`explode: false` and `?tags=a&tags=b` under
+// `form`/`explode: true` are one array, and a matrix value may arrive
+// as `;id=3;id=4` in one raw or as `;id=3` and `;id=4` in two.
+fn items_of(p: oapidoc.OapiParam, raw: [Str]) -> [Str]
+    if p.style == OapiStyleForm and p.explode
+        return raw[:]
+    let exploded_matrix = p.explode and p.style == OapiStyleMatrix
+    var out: [Str] = []
+    for one in raw
+        for piece in str.split(strip_param_prefix(p, one), separator_for(p))
+            var item = piece
+            if exploded_matrix
+                item = strip_item_name(p, item)
+            if not str.is_empty(item)
+                out = list.push(out, item)
+    out
+
+// A deep object's member as `key=value`, whatever the spelling: `R=100`
+// and `color[R]=100` are the same member.
+fn deep_member(p: oapidoc.OapiParam, one: Str) -> Str
+    let head = "${p.name}["
+    if not str.starts_with(one, head)
+        return one
+    let rest = str.slice(one, str.len(head), str.len(one))
+    match str.index(rest, "]=")
+        None     =>
+            return one
+        Some(at) =>
+            return "${str.slice(rest, 0, at)}=${str.slice(rest, at + 2, str.len(rest))}"
+
+// The first value a name/value list gives a name.
+fn pair_value(pairs: [(Str, Str)], name: Str) -> ?Str
+    for pair in pairs
+        if pair.0 == name
+            return Some(pair.1)
+    // cov: skip — unreachable: `check` refuses a path parameter the template does not name, so a compiled document always carries a value for one; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+    None
+
+// Every value a query string gives one parameter, in order: an exploded
+// array arrives as a repetition of the name rather than as one value.
+fn query_raws(query: [(Str, Str)], name: Str) -> [Str]
+    var out: [Str] = []
+    for pair in query
+        if pair.0 == name
+            out = list.push(out, pair.1)
+    out
+
+// A deep object's members as `sub=value` raw values.
+fn deep_raws(query: [(Str, Str)], name: Str) -> [Str]
+    var out: [Str] = []
+    let head = "${name}["
+    for pair in query
+        if str.starts_with(pair.0, head) and str.ends_with(pair.0, "]")
+            out = list.push(out, "${str.slice(pair.0, str.len(head), str.len(pair.0) - 1)}=${pair.1}")
+    out
+
+// A header's value, compared case-insensitively as HTTP says.
+fn header_named(headers: [(Str, Str)], name: Str) -> ?Str
+    let want = str.lower(name)
+    for pair in headers
+        if str.lower(pair.0) == want
+            return Some(pair.1)
+    None
+
+// A header's value, or `""`.
+fn header_text(headers: [(Str, Str)], name: Str) -> Str
+    let found = header_named(headers, name)
+    if found == None
+        return ""
+    found ?? ""
+
+// A cookie's value out of the one `Cookie` header.
+fn cookie_named(headers: [(Str, Str)], name: Str) -> ?Str
+    let jar = header_named(headers, "Cookie")
+    if jar == None
+        return None
+    for one in str.split(jar ?? "", ";")
+        let trimmed = str.trim(one)
+        let at = str.index(trimmed, "=")
+        if at != None
+            if str.slice(trimmed, 0, at ?? 0) == name
+                return Some(str.slice(trimmed, (at ?? 0) + 1, str.len(trimmed)))
+    None
+
+// The raw values a request gives one parameter, however it is carried.
+fn raw_values(p: oapidoc.OapiParam, path_values: [(Str, Str)], query: [(Str, Str)],
+              headers: [(Str, Str)]) -> [Str]
+    if p.location == OapiInPath
+        let raw = pair_value(path_values, p.name)
+        if raw == None
+            // cov: skip — unreachable: the same, and `template_values` only records a segment it found non-empty; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+            return []
+        return [raw ?? ""]
+    if p.location == OapiInQuery
+        if p.style == OapiStyleDeepObject
+            return deep_raws(query, p.name)
+        return query_raws(query, p.name)
+    if p.location == OapiInHeader
+        let raw = header_named(headers, p.name)
+        if raw == None
+            return []
+        return [raw ?? ""]
+    let raw = cookie_named(headers, p.name)
+    if raw == None
+        return []
+    [raw ?? ""]
+
+// Where in the document a parameter is written.
+//
+// Looked up by name and location rather than by index, because
+// `oapidoc.parameters_of` answers the MERGED list and its order is not
+// the document's order.
+//
+// Two lists to look in, because the merged list has two sources: the
+// operation's own `parameters` array, and the one the PATH ITEM
+// declares, which every operation under it inherits. Only the first was
+// searched, so a parameter declared once for the whole path — the
+// ordinary way to write one that every method here takes — was found
+// nowhere: its schema pointer came back empty, its declared constraints
+// were never checked at all, and a failure about it named `""` as the
+// place the rule came from. The operation's own entry is looked for
+// first, which is the same precedence `parameters_of` merges with.
+fn param_pointer(root: JsonValueH, at: Str, item_at: Str, p: oapidoc.OapiParam) -> Str
+    let own = param_pointer_in(root, "${at}/parameters", p)
+    if not str.is_empty(own)
+        return own
+    param_pointer_in(root, "${item_at}/parameters", p)
+
+// The pointer to a parameter in one `parameters` array, or `""`.
+fn param_pointer_in(root: JsonValueH, list_ptr: Str, p: oapidoc.OapiParam) -> Str
+    let list_value = value_at(root, list_ptr)
+    if list_value == None
+        return ""
+    let n = json.len(list_value ?? json.null()) ?? 0
+    var found = ""
+    var i = 0
+    while i < n and str.is_empty(found)
+        let here = "${list_ptr}/${str.from_int(i)}"
+        if text_at(root, "${here}/name") == p.name
+            if text_at(root, "${here}/in") == oapidoc.param_in_name(p.location)
+                found = here
+        i = i + 1
+    found
+
+// The pointer to a parameter's schema in the document, or `""` when
+// there is none to validate against.
+fn param_schema_pointer(c: OapiCompiled, at: Str, item_at: Str, p: oapidoc.OapiParam) -> Str
+    let where = param_pointer(c.root, at, item_at, p)
+    if str.is_empty(where)
+        // cov: skip — unreachable: the parameter was merged from this rendering, so its own place is there; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+        return ""
+    let schema = "${where}/schema"
+    if value_at(c.root, schema) == None
+        // cov: skip — unreachable: `param_value` writes a `schema` for every parameter, absent or not; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+        return ""
+    schema
+
+// schema-nv's verdict on one instance at one position.
+fn verdict(c: OapiCompiled, pointer: Str, instance: JsonValueH) -> ?schvalidate.SchOutput
+    match schema_at(c, pointer)
+        None         => None
+        Some(schema) => Some(schvalidate.validate(schema, instance))
+
+// Everything schema-nv has to say about one instance at one position.
+//
+// The pointer a failure carries is the CANONICAL key of the position —
+// the component a `$ref` position names rather than the position it was
+// written at — because that is where the rule is written. Built from
+// the position, a failure inside a `$ref`'d schema named a
+// `.../schema/required` that no document has, which is a string rather
+// than a place and is the one thing the `root` field exists to avoid.
+// A reference to a reference is followed to the end of the chain by
+// `keyword_location`, so the pointer names the component the rule is
+// written in however many hops away it is.
+fn schema_failures(c: OapiCompiled, pointer: Str, location: OapiFailureIn, name: Str,
+                   instance: JsonValueH) -> [OapiFailure]
+    var out: [OapiFailure] = []
+    match verdict(c, pointer, instance)
+        None           =>
+            ()
+        Some(produced) =>
+            for u in produced.errors
+                out = list.push(out, failure(location, name, u.instance_location,
+                                             keyword_location(c, pointer, u.keyword_location),
+                                             u.message))
+    out
+
+// What a schema declares itself to be, for a message.
+fn declared(r: oapidoc.OapiSchemaRef) -> Str
+    let kind = schema_type(r)
+    if str.is_empty(kind)
+        return "shape"
+    kind
+
+// Everything wrong with the parameters of one request.
+//
+// `item.path_template` is what says where the parameters every
+// operation under a path inherits are written, so a failure about one
+// of them names its own place rather than nothing.
+fn param_failures(c: OapiCompiled, item: oapidoc.OapiPathItem, op: oapidoc.OapiOperation, at: Str,
+                  path_values: [(Str, Str)], query: [(Str, Str)],
+                  headers: [(Str, Str)]) -> [OapiFailure]
+    var out: [OapiFailure] = []
+    let item_at = path_item_pointer_at(item.path_template)
+    for p in oapidoc.parameters_of(item, op)
+        let raws = raw_values(p, path_values, query, headers)
+        let pointer = param_schema_pointer(c, at, item_at, p)
+        if list.is_empty(raws)
+            if p.required
+                out = list.push(out, failure(in_of(p.location), p.name, "", pointer,
+                                             "required and not in the request"))
+        else
+            match decode_param(p, raws)
+                None        =>
+                    out = list.push(out, failure(in_of(p.location), p.name, "", pointer,
+                                                 "not a value of the declared ${declared(p.schema)}"))
+                Some(value) =>
+                    out = list.concat(out, schema_failures(c, pointer, in_of(p.location), p.name, value))
+    out
+
+// Everything wrong with the body of one request.
+//
+// A body the operation gives no request body for is a failure only when
+// there IS one: a request without a body is the ordinary case for the
+// operations that take none.
+fn body_failures(c: OapiCompiled, op: oapidoc.OapiOperation, at: Str, headers: [(Str, Str)],
+                 body: JsonValueH) -> [OapiFailure]
+    var out: [OapiFailure] = []
+    match op.request_body
+        Some(described) =>
+            out = body_failures_in(c, described, at, headers, body)
+        None            =>
+            if not json.is_null(body)
+                out = [failure(OapiFailBody, "", "", "${at}/requestBody",
+                               "the operation describes no request body")]
+    out
+
+// Everything wrong with a body whose request body the operation
+// describes.
+fn body_failures_in(c: OapiCompiled, described: oapidoc.OapiRequestBody, at: Str,
+                    headers: [(Str, Str)], body: JsonValueH) -> [OapiFailure]
+    let content_type = header_text(headers, "Content-Type")
+    let selected = media_type_match(described.content, content_type)
+    if json.is_null(body)
+        // `required` is what the field is FOR: the document says a
+        // request must carry a body, and one that carries none is the
+        // first thing that can be wrong. Checked before the media type
+        // because a request with no body has nothing for a media type to
+        // select.
+        if described.required
+            return [failure(OapiFailBody, "", "", "${at}/requestBody/required",
+                            "the operation requires a request body and the request has none")]
+        return []
+    if str.is_empty(selected)
+        return [failure(OapiFailBody, "", "", "${at}/requestBody/content",
+                        "no media type of the request body accepts ${content_type}")]
+    schema_failures(c, "${at}/requestBody/content/${escape_segment(selected)}/schema",
+                    OapiFailBody, "", body)
+
+// ── Responses ──
+
+// A media type without its parameters: `application/json;
+// charset=utf-8` is `application/json`.
+fn essence_of(content_type: Str) -> Str
+    let at = str.index(content_type, ";")
+    if at == None
+        return str.lower(str.trim(content_type))
+    str.lower(str.trim(str.slice(content_type, 0, at ?? 0)))
+
+// Which of a set of declared media types a request or response
+// `Content-Type` selects, or `""`.
+//
+// Three passes rather than one, because the order is the rule: an exact
+// match first, then a family such as `application/*`, then `*/*`, so
+// that a document declaring both `*/*` and `application/json` selects
+// the one it wrote down.
+fn media_type_match(ms: [oapidoc.OapiMediaType], content_type: Str) -> Str
+    let essence = essence_of(content_type)
+    if str.is_empty(essence)
+        return ""
+    for m in ms
+        if m.media_type == essence
+            return m.media_type
+    let slash = str.index(essence, "/")
+    if slash != None
+        let family = "${str.slice(essence, 0, slash ?? 0)}/*"
+        for m in ms
+            if m.media_type == family
+                return m.media_type
+    for m in ms
+        if m.media_type == "*/*"
+            return m.media_type
+    ""
+
+// Which media type of an operation's request body a `Content-Type`
+// selects.
+fn content_type_at(op: oapidoc.OapiOperation, content_type: Str) -> Str
+    match op.request_body
+        None            => ""
+        Some(described) => media_type_match(described.content, content_type)
+
+// The response a status selects.
+fn response_named(rs: [oapidoc.OapiResponse], key: Str) -> ?oapidoc.OapiResponse
+    for one in rs
+        if one.status == key
+            return Some(one)
+    None
+
+// The response a status selects: the exact code, then the class such as
+// `4XX`, then `default`.
+//
+// The order the specification gives, and the reason an operation that
+// answers a 404 through its `default` is not told it has no 404.
+fn response_for(op: oapidoc.OapiOperation, status: Int) -> ?oapidoc.OapiResponse
+    let exact = str.from_int(status)
+    let hit = response_named(op.responses, exact)
+    if hit != None
+        return hit
+    let by_class = response_named(op.responses, "${str.slice(exact, 0, 1)}XX")
+    if by_class != None
+        return by_class
+    response_named(op.responses, "default")
+
+// Everything wrong with one response.
+//
+// A body is checked only for a response that declares a media type for
+// it: a `JSON` payload answered by a response that writes its media
+// types as `*/*` is checked, and one checked against a media type the
+// response does not declare is not, because there is no schema to check
+// it against.
+fn response_failures(c: OapiCompiled, op: oapidoc.OapiOperation, at: Str, status: Int,
+                     headers: [(Str, Str)], body: JsonValueH) -> [OapiFailure]
+    var out: [OapiFailure] = []
+    match response_for(op, status)
+        Some(r) =>
+            out = checked_response(c, r, at, headers, body)
+        None    =>
+            out = [failure(OapiFailResponse, "", "", "${at}/responses",
+                           "no response for ${str.from_int(status)} and no default")]
+    out
+
+// Everything wrong with what one response answers.
+fn checked_response(c: OapiCompiled, r: oapidoc.OapiResponse, at: Str, headers: [(Str, Str)],
+                    body: JsonValueH) -> [OapiFailure]
+    var out: [OapiFailure] = []
+    let media = "${at}/responses/${escape_segment(r.status)}"
+    if not json.is_null(body)
+        let selected = media_type_match(r.content, header_text(headers, "Content-Type"))
+        if not str.is_empty(selected)
+            for f in schema_failures(c, "${media}/content/${escape_segment(selected)}/schema",
+                                     OapiFailResponse, "", body)
+                out = list.push(out, f)
+    for h in r.headers
+        let raw = header_named(headers, h.name)
+        if raw != None
+            match decode_param(oapidoc.parameter(h.name, OapiInHeader, h.schema), [raw ?? ""])
+                None        => ()
+                Some(value) =>
+                    for f in schema_failures(c, "${media}/headers/${escape_segment(h.name)}/schema",
+                                             OapiFailResponse, h.name, value)
+                        out = list.push(out, f)
+    out
+
+// ── Security ──
+
+// The header a request must carry for one named scheme, or `""` when
+// the scheme is not one a header can show.
+//
+// The list is read through a local slice rather than straight off the
+// parameter. Iterating `doc.components.security_schemes` — a
+// `[(Str, OapiSecurityScheme)]` two members under a by-value
+// `OapiDoc` — leaks one `OapiSecurityScheme` cell per scheme in a
+// compiled build, so `novo test` printed a leak table and exited 23
+// with every assertion green. A slice reads the same elements without
+// it. Revert this line when a toolchain releases the payloads and the
+// suite stays green without it.
+fn scheme_header(doc: oapidoc.OapiDoc, name: Str) -> Str
+    let schemes = doc.components.security_schemes[:]
+    for pair in schemes
+        if pair.0 == name
+            return header_of_scheme(pair.1)
+    // cov: skip — unreachable: `check` refuses a requirement naming a scheme nobody defined; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+    ""
+
+// The header one scheme is carried in.
+//
+// `""` for a scheme a header cannot show: an api key in the query
+// string or in a cookie, and a client certificate, are not visible to a
+// function that is handed headers, and answering for them would be a
+// check that passes whatever it cannot see.
+fn header_of_scheme(s: oapidoc.OapiSecurityScheme) -> Str
+    match s
+        OapiSecApiKey(key, location, _) =>
+            if location == OapiInHeader
+                key
+            else
+                ""
+        OapiSecHttp(_, _, _)            => "Authorization"
+        OapiSecOAuth2(_, _)             => "Authorization"
+        OapiSecOpenIdConnect(_, _)      => "Authorization"
+        OapiSecMutualTls(_)             => ""
+
+// Whether a request carries something for every scheme one requirement
+// names: the specification's AND within an alternative.
+fn requirement_present(doc: oapidoc.OapiDoc, r: oapidoc.OapiSecurityReq,
+                       headers: [(Str, Str)]) -> Bool
+    var ok = true
+    for pair in r.schemes
+        let header = scheme_header(doc, pair.0)
+        if str.is_empty(header)
+            ok = false
+        else
+            if header_named(headers, header) == None
+                ok = false
+    ok
+
+// Whether a request satisfies an operation's security.
+//
+// The OR-of-ANDs: one requirement's every scheme present is enough, and
+// an operation that requires nothing is satisfied by definition — which
+// is the answer `security_present` publishes for a public operation.
+fn security_satisfied(c: OapiCompiled, op: oapidoc.OapiOperation, headers: [(Str, Str)]) -> Bool
+    let considered = oapidoc.security_of(c.doc, op)
+    if list.is_empty(considered)
+        return true
+    for r in considered
+        if requirement_present(c.doc, r, headers)
+            return true
+    false
+
+// One requirement's schemes, for a message.
+fn requirement_text(r: oapidoc.OapiSecurityReq) -> Str
+    let names: [Str] = list.map(r.schemes, pair => pair.0)
+    str.join(names, " + ")
+
+// The one failure a request's security earns, if it earns one.
+//
+// One failure rather than one per alternative, because the alternatives
+// are what a request may choose between and reporting each as missing
+// would tell a client it did three things wrong when it did none.
+fn security_failures(c: OapiCompiled, op: oapidoc.OapiOperation,
+                     headers: [(Str, Str)]) -> [OapiFailure]
+    var out: [OapiFailure] = []
+    let considered = oapidoc.security_of(c.doc, op)
+    if list.is_empty(considered)
+        return out
+    var alternatives: [Str] = []
+    for r in considered
+        if requirement_present(c.doc, r, headers)
+            return out
+        alternatives = list.push(alternatives, requirement_text(r))
+    let wanted = str.join(alternatives, " or ")
+    out = list.push(out, failure(OapiFailRequest, "", "", "",
+                                 "nothing in the request satisfies ${wanted}"))
+    out
+
+// ── Encoding ──
+
+// A body value with the prefix a matrix or label raw value carries.
+fn prefixed(p: oapidoc.OapiParam, body: Str) -> Str
+    if p.style == OapiStyleMatrix
+        return ";${p.name}=${body}"
+    if p.style == OapiStyleLabel
+        return ".${body}"
+    body
+
+// A JSON value as the text a request carries: a string is its own
+// characters rather than its quoted form.
+fn value_text(v: JsonValueH) -> Str
+    if json.type_of(v) == "string"
+        return json.to_str(v) ?? ""
+    json.stringify(v)
+
+// An object's members as name/value pairs.
+fn pairs_of(v: JsonValueH) -> [(Str, JsonValueH)]
+    var out: [(Str, JsonValueH)] = []
+    for key in json.keys(v)
+        let member = json.get(v, key)
+        if member != None
+            out = list.push(out, (key, member ?? json.null()))
+    out
+
+// The raw values an array becomes under one parameter's style.
+//
+// The styles that fix a name in front of every ITEM are the ones that
+// answer several raw values; the rest write one, with the name in front
+// of the whole of it.
+fn encode_items(p: oapidoc.OapiParam, items: [JsonValueH]) -> [Str]
+    let texts = list.map(items, v => value_text(v))
+    if list.is_empty(texts)
+        return []
+    if p.style == OapiStyleForm and p.explode
+        return texts
+    if p.explode and p.style == OapiStyleMatrix
+        let named: [Str] = list.map(texts, one => ";${p.name}=${one}")
+        return named
+    [prefixed(p, str.join(texts, separator_for(p)))]
+
+// One member of an object under the deepObject style, `name[key]=value`.
+//
+// The lambdas in `encode_pairs` hand the whole pair to these three
+// functions and do not read `pair.1` themselves: a lambda that reads the
+// JSON handle half of its tuple leaks the pair (filed as
+// memory-perceus/a-lambda-that-reads-the-handle-field-of-its-tuple-parameter-leaks-the-pair).
+fn deep_entry(name: Str, pair: (Str, JsonValueH)) -> Str
+    "${name}[${pair.0}]=${value_text(pair.1)}"
+
+// One member of an object under form style with explode, `key=value`.
+fn form_entry(pair: (Str, JsonValueH)) -> Str
+    "${pair.0}=${value_text(pair.1)}"
+
+// One member of an object under matrix style with explode, `;key=value`.
+fn matrix_entry(pair: (Str, JsonValueH)) -> Str
+    ";${pair.0}=${value_text(pair.1)}"
+
+// The raw values an object becomes under one parameter's style.
+fn encode_pairs(p: oapidoc.OapiParam, pairs: [(Str, JsonValueH)]) -> [Str]
+    if list.is_empty(pairs)
+        return []
+    if p.style == OapiStyleDeepObject
+        let deep: [Str] = list.map(pairs, pair => deep_entry(p.name, pair))
+        return deep
+    if p.style == OapiStyleForm and p.explode
+        let named: [Str] = list.map(pairs, pair => form_entry(pair))
+        return named
+    if p.explode and p.style == OapiStyleMatrix
+        let members: [Str] = list.map(pairs, pair => matrix_entry(pair))
+        return members
+    var flat: [Str] = []
+    for pair in pairs
+        if p.explode
+            flat = list.push(flat, "${pair.0}=${value_text(pair.1)}")
+        else
+            flat = list.push(flat, pair.0)
+            flat = list.push(flat, value_text(pair.1))
+    [prefixed(p, str.join(flat, separator_for(p)))]
+
 // Compile a document: resolve every `$ref`, compile every schema.
 //
 // `registry` carries the external documents the host fetched for
@@ -125,7 +1260,29 @@ pub struct OapiFailure
 // ```
 pub fn compile(doc: oapidoc.OapiDoc,
                registry: schcompile.SchRegistry) -> Result<OapiCompiled, oapidoc.OapiError> []
-    todo("openapi-nv.oapivalid.compile")
+    for complaint in oapidoc.check(doc)
+        return Err(complaint)
+    let root = oapijson.to_json(doc)
+    let uri = "urn:openapi-nv:document"
+    let compiler = schcompile.with_document(registry, uri, root)
+    let positions = schema_pointers(root, "", false)
+    var schemas: [(Str, schcompile.SchSchema)] = []
+    for position in positions
+        let key = canonical_key(root, position)
+        if schema_by_key(schemas, key) == None
+            match schcompile.compile_with(ref_wrapper(uri, key), compiler)
+                Ok(schema) =>
+                    schemas = list.push(schemas, (key, schema))
+                Err(fault) =>
+                    // cov: skip — unreachable: schema-nv compiles every value `schema_pointers` can find, so this refusal has no path to it (see the CHANGELOG's `### Known`); a mutation of this arm kills nothing (measured — see the CHANGELOG)
+                    return Err(OapiBadSchema(key, fault.message()))
+    let compiled = OapiCompiled { operation_count: list.len(oapidoc.operations(doc)),
+                                  schema_count: list.len(schemas),
+                                  has_annotation_formats: uses_format(positions, root),
+                                  doc: doc,
+                                  root: root,
+                                  schemas: schemas }
+    Ok(compiled)
 
 // Everything wrong with a request, against the operation it reaches.
 //
@@ -140,7 +1297,12 @@ pub fn compile(doc: oapidoc.OapiDoc,
 // or `json.null()` for a request that has none.
 pub fn validate_request(c: OapiCompiled, method: Str, path: Str, headers: [(Str, Str)],
                         body: JsonValueH) -> [OapiFailure] []
-    todo("openapi-nv.oapivalid.validate_request")
+    match str.index(path, "?")
+        Some(at) =>
+            validate_request_parts(c, method, str.slice(path, 0, at),
+                                   str.slice(path, at + 1, str.len(path)), headers, body)
+        None     =>
+            validate_request_parts(c, method, path, "", headers, body)
 
 // The same, with the query string supplied separately.
 //
@@ -149,7 +1311,18 @@ pub fn validate_request(c: OapiCompiled, method: Str, path: Str, headers: [(Str,
 // split it again and the two cannot disagree about where the path ends.
 pub fn validate_request_parts(c: OapiCompiled, method: Str, path: Str, query: Str,
                               headers: [(Str, Str)], body: JsonValueH) -> [OapiFailure] []
-    todo("openapi-nv.oapivalid.validate_request_parts")
+    match operation_lookup(c.doc, method, path)
+        None      =>
+            [reach_failure(c.doc, method, path, OapiFailRequest)]
+        Some(hit) =>
+            var out: [OapiFailure] = []
+            let item = c.doc.paths[hit.0]
+            let op = item.operations[hit.1]
+            let at = operation_pointer_at(item.path_template, oapidoc.method_name(op.method))
+            out = list.concat(out, security_failures(c, op, headers))
+            out = list.concat(out, param_failures(c, item, op, at, hit.2, url.query_params(query), headers))
+            out = list.concat(out, body_failures(c, op, at, headers, body))
+            out
 
 // Everything wrong with a RESPONSE, against the operation it answers.
 //
@@ -162,7 +1335,14 @@ pub fn validate_request_parts(c: OapiCompiled, method: Str, path: Str, query: St
 // description is stale.
 pub fn validate_response(c: OapiCompiled, method: Str, path: Str, status: Int,
                          headers: [(Str, Str)], body: JsonValueH) -> [OapiFailure] []
-    todo("openapi-nv.oapivalid.validate_response")
+    match operation_lookup(c.doc, method, path)
+        None      =>
+            [reach_failure(c.doc, method, path, OapiFailResponse)]
+        Some(hit) =>
+            let item = c.doc.paths[hit.0]
+            let op = item.operations[hit.1]
+            let at = operation_pointer_at(item.path_template, oapidoc.method_name(op.method))
+            response_failures(c, op, at, status, headers, body)
 
 // Which operation a request path and method reach, as a JSON Pointer
 // into the document.
@@ -172,7 +1352,9 @@ pub fn validate_response(c: OapiCompiled, method: Str, path: Str, status: Int,
 // wrong", and a service logging the two together cannot tell a bad
 // client from a missing description.
 pub fn operation_pointer(c: OapiCompiled, method: Str, path: Str) -> ?Str []
-    todo("openapi-nv.oapivalid.operation_pointer")
+    match operation_lookup(c.doc, method, path)
+        None      => None
+        Some(hit) => Some(pointer_of(c.doc, hit))
 
 // Whether a request carries something for every security requirement
 // the operation has.
@@ -184,7 +1366,11 @@ pub fn operation_pointer(c: OapiCompiled, method: Str, path: Str) -> ?Str []
 // would have an authorisation check that any client passes by sending
 // a header.
 pub fn security_present(c: OapiCompiled, method: Str, path: Str, headers: [(Str, Str)]) -> Bool []
-    todo("openapi-nv.oapivalid.security_present")
+    match operation_lookup(c.doc, method, path)
+        None      =>
+            false
+        Some(hit) =>
+            security_satisfied(c, c.doc.paths[hit.0].operations[hit.1], headers)
 
 // Which media type of the operation's request body a `Content-Type`
 // selects, or `""`.
@@ -196,7 +1382,11 @@ pub fn security_present(c: OapiCompiled, method: Str, path: Str, headers: [(Str,
 // the dependency this package would take if the two ever have to agree
 // about a `+json` suffix.
 pub fn content_type_for(c: OapiCompiled, method: Str, path: Str, content_type: Str) -> Str []
-    todo("openapi-nv.oapivalid.content_type_for")
+    match operation_lookup(c.doc, method, path)
+        None      =>
+            ""
+        Some(hit) =>
+            content_type_at(c.doc.paths[hit.0].operations[hit.1], content_type)
 
 // Only the failures from one location.
 //
@@ -204,7 +1394,11 @@ pub fn content_type_for(c: OapiCompiled, method: Str, path: Str, content_type: S
 // query parameter, which some APIs distinguish and this package should
 // not decide for them.
 pub fn failures_in(fs: [OapiFailure], location: OapiFailureIn) -> [OapiFailure] []
-    todo("openapi-nv.oapivalid.failures_in")
+    var out: [OapiFailure] = []
+    for f in fs
+        if f.location == location
+            out = list.push(out, f)
+    out
 
 // The failures as a JSON value a service can send.
 //
@@ -214,15 +1408,34 @@ pub fn failures_in(fs: [OapiFailure], location: OapiFailureIn) -> [OapiFailure] 
 // rely on across services is worth more than each one inventing its
 // own.
 pub fn failures_json(fs: [OapiFailure]) -> JsonValueH []
-    todo("openapi-nv.oapivalid.failures_json")
+    let errors = list.map(fs, f => failure_json(f))
+    json.object([("title", json.string("the request does not match its document")),
+                 ("status", json.int(400)),
+                 ("errors", json.array(errors))])
 
 // One failure's one-line report.
 pub fn failure_text(f: OapiFailure) -> Str []
-    todo("openapi-nv.oapivalid.failure_text")
+    let place = failure_in_name(f.location)
+    var what = place
+    if not str.is_empty(f.name)
+        what = "${place} ${f.name}"
+    var out = "${what}: ${f.message}"
+    if not str.is_empty(f.instance_location)
+        out = "${out} at ${f.instance_location}"
+    if not str.is_empty(f.schema_location)
+        out = "${out} (${f.schema_location})"
+    out
 
 // The location's name, for a log line and for `failures_json`.
 pub fn failure_in_name(location: OapiFailureIn) -> Str []
-    todo("openapi-nv.oapivalid.failure_in_name")
+    match location
+        OapiFailPath     => "path"
+        OapiFailQuery    => "query"
+        OapiFailHeader   => "header"
+        OapiFailCookie   => "cookie"
+        OapiFailBody     => "body"
+        OapiFailRequest  => "request"
+        OapiFailResponse => "response"
 
 // A parameter's value decoded from its serialisation style.
 //
@@ -233,11 +1446,31 @@ pub fn failure_in_name(location: OapiFailureIn) -> Str []
 // a caller building a request needs the same rules in reverse and two
 // implementations of them would disagree.
 pub fn decode_param(p: oapidoc.OapiParam, raw: [Str]) -> ?JsonValueH []
-    todo("openapi-nv.oapivalid.decode_param")
+    if list.is_empty(raw)
+        return None
+    let kind = schema_type(p.schema)
+    if p.style == OapiStyleDeepObject
+        return object_items(list.map(raw, one => deep_member(p, one)))
+    let items = items_of(p, raw)
+    if list.is_empty(items)
+        return None
+    if kind == "array"
+        return Some(json.array(list.map(items, s => guess_value(s))))
+    if kind == "object"
+        return object_items(items)
+    if list.len(items) > 1
+        return Some(json.array(list.map(items, s => guess_value(s))))
+    scalar(kind, items[0])
 
 // A parameter's value encoded into its serialisation style.
 //
 // The reverse, for a client. Answers the raw values a request should
 // carry — a list because an exploded parameter is several.
 pub fn encode_param(p: oapidoc.OapiParam, value: JsonValueH) -> [Str] []
-    todo("openapi-nv.oapivalid.encode_param")
+    if json.is_null(value)
+        return []
+    if json.type_of(value) == "array"
+        return encode_items(p, json.to_list(value) ?? [])
+    if json.type_of(value) == "object"
+        return encode_pairs(p, pairs_of(value))
+    [prefixed(p, value_text(value))]

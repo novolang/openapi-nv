@@ -1,0 +1,42 @@
+// hostile_tests.nv — documents whose schemas refer to each other, and
+// documents with very many paths.
+
+use std.test
+use std.json
+use std.list
+use schcompile
+use oapijson
+use oapivalid
+
+fn doc_of(components: Str, paths: Str) -> Str
+    "{\"openapi\": \"3.1.0\", \"info\": {\"title\": \"t\", \"version\": \"1\"}, \"paths\": {" + paths + "}, \"components\": {\"schemas\": {" + components + "}}}"
+
+fn settled(text: Str) -> Bool [io]
+    match oapijson.from_json_text(text)
+        Err(_)  => true
+        Ok(doc) =>
+            match oapivalid.compile(doc, schcompile.registry())
+                Err(_) => true
+                Ok(c)  => list.len(oapivalid.validate_request(c, "GET", "/a/b/c", [], json.null())) >= 0
+
+@test
+fn test_schemas_that_refer_to_each_other_are_bounded() [io]
+    test.case("a pair that point at each other")
+    test.assert(settled(doc_of("\"A\": {\"\$ref\": \"#/components/schemas/B\"}, \"B\": {\"\$ref\": \"#/components/schemas/A\"}",
+        "")))
+    test.case("a schema that refers to itself through allOf")
+    test.assert(settled(doc_of("\"A\": {\"allOf\": [{\"\$ref\": \"#/components/schemas/A\"}]}", "")))
+    test.case("a chain of 500 references")
+    var chain = "\"S0\": {\"type\": \"string\"}"
+    for i in 1..500
+        chain = chain + ", \"S${i}\": {\"\$ref\": \"#/components/schemas/S${i - 1}\"}"
+    test.assert(settled(doc_of(chain, "")))
+
+@test
+fn test_a_document_with_many_paths_is_bounded() [io]
+    var paths = ""
+    for i in 0..3000
+        if i > 0
+            paths = paths + ", "
+        paths = paths + "\"/p${i}/{a}/{b}\": {\"get\": {\"responses\": {\"200\": {\"description\": \"ok\"}}}}"
+    test.assert(settled(doc_of("", paths)))

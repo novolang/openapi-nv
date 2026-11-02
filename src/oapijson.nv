@@ -1,7 +1,5 @@
 // oapijson.nv — a document to and from the standard library's JSON.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // **YAML IS NOT THIS PACKAGE'S JOB, AND SAYING SO IS THE POINT.**  Most
 // OpenAPI documents in the world are YAML, and a reader will look here
 // for `from_yaml` first.  It is not here, and the reason is that YAML
@@ -34,24 +32,958 @@
 // them, in the order they arrived.
 
 use std.json
+use std.list
+use std.str
 use oapidoc
+
+// ── Member access ────────────────────────────────────────────────────
+//
+// An ABSENT member and a member of the wrong kind are different
+// answers: the first takes the caller's default, the second is a
+// complaint.  That is the whole of what "strict" means here, and the
+// reason it matters is `from_json`'s own sentence — a document whose
+// `paths` is a list instead of an object is one somebody generated
+// wrongly, and reading it as empty would hide that.
+//
+// The exception is PROSE.  A `description` that is a number is a
+// document nobody will read anyway, and refusing the whole document
+// over a field nothing computes with would be strictness pointed the
+// wrong way, so `text_member` takes what is there and answers `""`
+// otherwise.  Every member that decides what a request MEANS goes
+// through the strict readers.
+
+// A JSON Pointer one member further down.
+fn member_at(at: Str, key: Str) -> Str
+    "${at}/${oapidoc.pointer_escape(key)}"
+
+// The elements of an array value, and nothing for anything else.
+fn elements(a: JsonValueH) -> [JsonValueH]
+    json.to_list(a) ?? []
+
+// The members of an object, each with the name it is filed under.
+//
+// One place for the `keys`-then-`get` walk a reader would otherwise
+// repeat at every object it reads.
+fn members(v: JsonValueH) -> [(Str, JsonValueH)]
+    var out: [(Str, JsonValueH)] = []
+    for key in json.keys(v)
+        match json.get(v, key)
+            Some(m) =>
+                out = list.push(out, (key, m))
+            // cov: skip — unreachable: `key` came from `json.keys(v)`, so `json.get` answers it; a mutation of this arm kills nothing (measured — see the CHANGELOG)
+            None    => ()
+    out
+
+// A prose member. See the note above: whatever is there, or `""`.
+fn text_member(v: JsonValueH, key: Str) -> Str
+    json.get_str(v, key) ?? ""
+
+// A member whose value decides something, read strictly. Absent answers
+// the caller's default; present and not a string is a complaint.
+fn str_member(v: JsonValueH, key: Str, at: Str) -> Result<Str, oapidoc.OapiError>
+    match json.get(v, key)
+        None    =>
+            Ok("")
+        Some(m) =>
+            match json.to_str(m)
+                Some(s) => Ok(s)
+                None    => Err(OapiWrongKind(member_at(at, key), "string", json.type_of(m)))
+
+// The same, but absent is a complaint too.
+fn req_str(v: JsonValueH, key: Str, at: Str) -> Result<Str, oapidoc.OapiError>
+    match json.get(v, key)
+        None    => Err(OapiMissingField(at, key))
+        Some(m) =>
+            match json.to_str(m)
+                Some(s) => Ok(s)
+                None    => Err(OapiWrongKind(member_at(at, key), "string", json.type_of(m)))
+
+// A boolean member, with the default the specification gives it.
+fn bool_member(v: JsonValueH, key: Str, at: Str, dflt: Bool) -> Result<Bool, oapidoc.OapiError>
+    match json.get(v, key)
+        None    => Ok(dflt)
+        Some(m) =>
+            match json.to_bool(m)
+                Some(b) => Ok(b)
+                None    => Err(OapiWrongKind(member_at(at, key), "boolean", json.type_of(m)))
+
+// An object member; an absent one answers an empty object.
+fn obj_member(v: JsonValueH, key: Str, at: Str) -> Result<JsonValueH, oapidoc.OapiError>
+    match json.get(v, key)
+        None    =>
+            Ok(json.object([]))
+        Some(m) =>
+            if json.type_of(m) == "object"
+                Ok(m)
+            else
+                Err(OapiWrongKind(member_at(at, key), "object", json.type_of(m)))
+
+// An array member; an absent one answers an empty array.
+fn arr_member(v: JsonValueH, key: Str, at: Str) -> Result<JsonValueH, oapidoc.OapiError>
+    match json.get(v, key)
+        None    =>
+            Ok(json.array([]))
+        Some(m) =>
+            if json.type_of(m) == "array"
+                Ok(m)
+            else
+                Err(OapiWrongKind(member_at(at, key), "array", json.type_of(m)))
+
+// A list of strings at a member.
+fn str_list_member(v: JsonValueH, key: Str, at: Str) -> Result<[Str], oapidoc.OapiError>
+    match arr_member(v, key, at)
+        Err(e) =>
+            Err(e)
+        Ok(a)  =>
+            var out: [Str] = []
+            var i = 0
+            for m in elements(a)
+                match json.to_str(m)
+                    Some(s) =>
+                        out = list.push(out, s)
+                    None    =>
+                        return Err(OapiWrongKind("${member_at(at, key)}/${string_of_int(i)}",
+                                                 "string", json.type_of(m)))
+                i = i + 1
+            Ok(out)
+
+// A parameter's location by the name a document spells it with.
+fn param_in_named(name: Str) -> ?oapidoc.OapiParamIn
+    match name
+        "path"   => Some(OapiInPath)
+        "query"  => Some(OapiInQuery)
+        "header" => Some(OapiInHeader)
+        "cookie" => Some(OapiInCookie)
+        _        => None
+
+// A style by the name a document spells it with.
+fn style_named(name: Str) -> ?oapidoc.OapiStyle
+    match name
+        "matrix"         => Some(OapiStyleMatrix)
+        "label"          => Some(OapiStyleLabel)
+        "form"           => Some(OapiStyleForm)
+        "simple"         => Some(OapiStyleSimple)
+        "spaceDelimited" => Some(OapiStyleSpaceDelimited)
+        "pipeDelimited"  => Some(OapiStylePipeDelimited)
+        "deepObject"     => Some(OapiStyleDeepObject)
+        _                => None
+
+// ── Reference resolution ─────────────────────────────────────────────
+//
+// A SCHEMA REFERENCE IS LEFT AS IT IS and a RESPONSE, PARAMETER OR
+// REQUEST BODY REFERENCE IS FOLLOWED, and that asymmetry is the type's
+// rather than this module's: `OapiSchemaRef` has an arm for a reference
+// because a schema is resolved by schema-nv at compile time, and
+// `OapiResponse`, `OapiParam` and `OapiRequestBody` have none, so a
+// reference in one of those positions has nowhere else to go.  That is
+// also why the walker here is not `oapidoc.resolve_local`: this one
+// runs while the document is still JSON, before there is an `OapiDoc`
+// to walk.
+
+// A value with its `$ref` chain followed, while it is a whole-value
+// reference. A chain that dangles, leaves the document or returns to a
+// pointer it has already visited is a complaint.
+fn deref(root: JsonValueH, v: JsonValueH) -> Result<JsonValueH, oapidoc.OapiError>
+    var current = v
+    var seen: [Str] = []
+    while json.type_of(current) == "object"
+        match json.get_str(current, "\$ref")
+            None      =>
+                return Ok(current)
+            Some(ptr) =>
+                if not str.starts_with(ptr, "#")
+                    return Err(OapiUnresolvedRef(ptr))
+                if list.contains(seen, ptr)
+                    return Err(OapiRefCycle(ptr))
+                seen = list.push(seen, ptr)
+                match oapidoc.json_pointer(root,
+                                           oapidoc.pointer_segments(str.slice(ptr, 1, str.len(ptr))))
+                    Some(target) =>
+                        current = target
+                    None         =>
+                        return Err(OapiDanglingRef(ptr))
+    Ok(current)
+
+// A value with its reference followed, as the reader's working value.
+fn resolved(root: JsonValueH, v: JsonValueH, at: Str) -> Result<JsonValueH, oapidoc.OapiError>
+    if json.type_of(v) != "object"
+        Err(OapiWrongKind(at, "object", json.type_of(v)))
+    else
+        match deref(root, v)
+            Err(e)  => Err(e)
+            Ok(end) =>
+                if json.type_of(end) == "object"
+                    Ok(end)
+                else
+                    Err(OapiWrongKind(at, "object", json.type_of(end)))
+
+// One schema reference, in any of the four positions that take one.
+fn schema_at(root: JsonValueH, v: JsonValueH, key: Str,
+             at: Str) -> Result<oapidoc.OapiSchemaRef, oapidoc.OapiError>
+    match obj_member(v, key, at)
+        Err(e) => Err(e)
+        Ok(m)  => Ok(schema_ref_of(m))
+
+// ── Reading ──────────────────────────────────────────────────────────
+//
+// One reader per object the specification names, each answering
+// `Result`, and `read_document` collecting rather than stopping: a
+// document with six faults in six subtrees comes back with all six.
+// Within a subtree the first fault wins, which is the granularity an
+// author can act on.
+
+// The contact object. Prose only, so there is nothing here to refuse.
+fn read_contact(v: JsonValueH) -> oapidoc.OapiContact
+    OapiContact { name: text_member(v, "name"),
+                  url: text_member(v, "url"),
+                  email: text_member(v, "email") }
+
+// The licence object. Prose only, like the contact.
+fn read_license(v: JsonValueH) -> oapidoc.OapiLicense
+    OapiLicense { name: text_member(v, "name"),
+                  identifier: text_member(v, "identifier"),
+                  url: text_member(v, "url") }
+
+// The info object. `title` and `version` are the two the specification
+// requires, and the only two this reader insists on.
+fn read_info(root: JsonValueH, v: JsonValueH,
+             at: Str) -> Result<oapidoc.OapiInfo, oapidoc.OapiError>
+    var title = ""
+    match req_str(v, "title", at)
+        Ok(s)  =>
+            title = s
+        Err(e) =>
+            return Err(e)
+    var version = ""
+    match req_str(v, "version", at)
+        Ok(s)  =>
+            version = s
+        Err(e) =>
+            return Err(e)
+    var contact = OapiContact { name: "", url: "", email: "" }
+    match obj_member(v, "contact", at)
+        Err(e) =>
+            return Err(e)
+        Ok(c)  =>
+            contact = read_contact(c)
+    var license = OapiLicense { name: "", identifier: "", url: "" }
+    match obj_member(v, "license", at)
+        Err(e) =>
+            return Err(e)
+        Ok(l)  =>
+            license = read_license(l)
+    let info = OapiInfo { title: title,
+                          summary: text_member(v, "summary"),
+                          description: text_member(v, "description"),
+                          terms_of_service: text_member(v, "termsOfService"),
+                          contact: contact,
+                          license: license,
+                          version: version }
+    Ok(info)
+
+// One server variable.
+fn read_server_var(root: JsonValueH, v: JsonValueH,
+                   at: Str) -> Result<oapidoc.OapiServerVar, oapidoc.OapiError>
+    var enum_values: [Str] = []
+    match str_list_member(v, "enum", at)
+        Ok(xs) =>
+            enum_values = xs[:]
+        Err(e) =>
+            return Err(e)
+    let var_spec = OapiServerVar { name: "",
+                               default_value: text_member(v, "default"),
+                               enum_values: enum_values,
+                               description: text_member(v, "description") }
+    Ok(var_spec)
+
+// One server.
+fn read_server(root: JsonValueH, v: JsonValueH,
+               at: Str) -> Result<oapidoc.OapiServer, oapidoc.OapiError>
+    var server_url = ""
+    match req_str(v, "url", at)
+        Ok(s)  =>
+            server_url = s
+        Err(e) =>
+            return Err(e)
+    var variables: [oapidoc.OapiServerVar] = []
+    match obj_member(v, "variables", at)
+        Err(e) =>
+            return Err(e)
+        Ok(vs) =>
+            for pair in members(vs)
+                match read_server_var(root, pair.1, member_at(member_at(at, "variables"), pair.0))
+                    Ok(sv) =>
+                        variables = list.push(variables,
+                                              OapiServerVar { name: pair.0,
+                                                              default_value: sv.default_value,
+                                                              enum_values: sv.enum_values,
+                                                              description: sv.description })
+                    Err(e) =>
+                        return Err(e)
+    let server = OapiServer { url: server_url,
+                            description: text_member(v, "description"),
+                            variables: variables }
+    Ok(server)
+
+// One response header.
+fn read_header(root: JsonValueH, v: JsonValueH, name: Str,
+               at: Str) -> Result<oapidoc.OapiHeaderSpec, oapidoc.OapiError>
+    var body = v
+    match resolved(root, v, at)
+        Ok(d)  =>
+            body = d
+        Err(e) =>
+            return Err(e)
+    var required = false
+    match bool_member(body, "required", at, false)
+        Ok(b)  =>
+            required = b
+        Err(e) =>
+            return Err(e)
+    var deprecated = false
+    match bool_member(body, "deprecated", at, false)
+        Ok(b)  =>
+            deprecated = b
+        Err(e) =>
+            return Err(e)
+    var schema: oapidoc.OapiSchemaRef = OapiSchemaAbsent
+    match schema_at(root, body, "schema", at)
+        Ok(s)  =>
+            schema = s
+        Err(e) =>
+            return Err(e)
+    let spec = OapiHeaderSpec { name: name,
+                                description: text_member(body, "description"),
+                                required: required,
+                                deprecated: deprecated,
+                                schema: schema }
+    Ok(spec)
+
+// One media type.
+//
+// A media type may be a reference in 3.1, and `resolved` is also what
+// refuses a member that is not an object at all: `content` keyed to a
+// number is a document somebody generated wrongly, not a media type
+// that happens to constrain nothing.
+fn read_media_type(root: JsonValueH, v: JsonValueH, media_type: Str,
+                   at: Str) -> Result<oapidoc.OapiMediaType, oapidoc.OapiError>
+    var body = v
+    match resolved(root, v, at)
+        Ok(d)  =>
+            body = d
+        Err(e) =>
+            return Err(e)
+    var schema: oapidoc.OapiSchemaRef = OapiSchemaAbsent
+    match schema_at(root, body, "schema", at)
+        Ok(s)  =>
+            schema = s
+        Err(e) =>
+            return Err(e)
+    let mt = OapiMediaType { media_type: media_type,
+                               schema: schema,
+                               example: json.get(body, "example") ?? json.null() }
+    Ok(mt)
+
+// A content object: media types are members.
+fn read_content(root: JsonValueH, v: JsonValueH,
+                at: Str) -> Result<[oapidoc.OapiMediaType], oapidoc.OapiError>
+    var out: [oapidoc.OapiMediaType] = []
+    match obj_member(v, "content", at)
+        Err(e) =>
+            return Err(e)
+        Ok(cs) =>
+            for pair in members(cs)
+                match read_media_type(root, pair.1, pair.0,
+                                      member_at(member_at(at, "content"), pair.0))
+                    Ok(x)  =>
+                        out = list.push(out, x)
+                    Err(e) =>
+                        return Err(e)
+    Ok(out)
+
+// A headers object inside a response: header names are members.
+fn read_headers(root: JsonValueH, v: JsonValueH,
+                at: Str) -> Result<[oapidoc.OapiHeaderSpec], oapidoc.OapiError>
+    var out: [oapidoc.OapiHeaderSpec] = []
+    match obj_member(v, "headers", at)
+        Err(e) =>
+            return Err(e)
+        Ok(hs) =>
+            for pair in members(hs)
+                match read_header(root, pair.1, pair.0, member_at(member_at(at, "headers"), pair.0))
+                    Ok(x)  =>
+                        out = list.push(out, x)
+                    Err(e) =>
+                        return Err(e)
+    Ok(out)
+
+// A request body.
+fn read_request_body(root: JsonValueH, v: JsonValueH,
+                     at: Str) -> Result<oapidoc.OapiRequestBody, oapidoc.OapiError>
+    var body = v
+    match resolved(root, v, at)
+        Ok(d)  =>
+            body = d
+        Err(e) =>
+            return Err(e)
+    var required = false
+    match bool_member(body, "required", at, false)
+        Ok(b)  =>
+            required = b
+        Err(e) =>
+            return Err(e)
+    var content: [oapidoc.OapiMediaType] = []
+    match read_content(root, body, at)
+        Ok(cs) =>
+            content = cs[:]
+        Err(e) =>
+            return Err(e)
+    let rb = OapiRequestBody { description: text_member(body, "description"),
+                                 required: required,
+                                 content: content }
+    Ok(rb)
+
+// One response.
+fn read_response(root: JsonValueH, v: JsonValueH, status: Str,
+                 at: Str) -> Result<oapidoc.OapiResponse, oapidoc.OapiError>
+    var body = v
+    match resolved(root, v, at)
+        Ok(d)  =>
+            body = d
+        Err(e) =>
+            return Err(e)
+    var description = ""
+    match str_member(body, "description", at)
+        Ok(s)  =>
+            description = s
+        Err(e) =>
+            return Err(e)
+    var headers: [oapidoc.OapiHeaderSpec] = []
+    match read_headers(root, body, at)
+        Ok(hs) =>
+            headers = hs[:]
+        Err(e) =>
+            return Err(e)
+    var content: [oapidoc.OapiMediaType] = []
+    match read_content(root, body, at)
+        Ok(cs) =>
+            content = cs[:]
+        Err(e) =>
+            return Err(e)
+    let out_resp = OapiResponse { status: status,
+                              description: description,
+                              headers: headers,
+                              content: content }
+    Ok(out_resp)
+
+// A responses object: statuses are members, `default` among them.
+fn read_responses(root: JsonValueH, v: JsonValueH,
+                  at: Str) -> Result<[oapidoc.OapiResponse], oapidoc.OapiError>
+    var out: [oapidoc.OapiResponse] = []
+    match obj_member(v, "responses", at)
+        Err(e) =>
+            return Err(e)
+        Ok(rs) =>
+            for pair in members(rs)
+                match read_response(root, pair.1, pair.0,
+                                    member_at(member_at(at, "responses"), pair.0))
+                    Ok(x)  =>
+                        out = list.push(out, x)
+                    Err(e) =>
+                        return Err(e)
+    if list.len(out) == 0
+        return Err(OapiMissingField(at, "responses"))
+    Ok(out)
+
+// One parameter.
+//
+// `style` and `explode` get the specification's default for the
+// location when the document does not write them, which is what makes
+// `?tags=a&tags=b` the default query spelling.  A `style` name outside
+// the seven is read as the default rather than refused: it is a string
+// nothing in this package computes with, and `check` is where a
+// document's faults are reported.
+fn read_param(root: JsonValueH, v: JsonValueH,
+              at: Str) -> Result<oapidoc.OapiParam, oapidoc.OapiError>
+    var body = v
+    match resolved(root, v, at)
+        Ok(d)  =>
+            body = d
+        Err(e) =>
+            return Err(e)
+    var name = ""
+    match req_str(body, "name", at)
+        Ok(s)  =>
+            name = s
+        Err(e) =>
+            return Err(e)
+    var location = OapiInQuery
+    match req_str(body, "in", at)
+        Ok(s)  =>
+            match param_in_named(s)
+                Some(l) =>
+                    location = l
+                None    =>
+                    return Err(OapiWrongKind(member_at(at, "in"),
+                                                    "path, query, header or cookie", s))
+        Err(e) =>
+            return Err(e)
+    var required = location == OapiInPath
+    match bool_member(body, "required", at, required)
+        Ok(b)  =>
+            required = b
+        Err(e) =>
+            return Err(e)
+    var deprecated = false
+    match bool_member(body, "deprecated", at, false)
+        Ok(b)  =>
+            deprecated = b
+        Err(e) =>
+            return Err(e)
+    var style = oapidoc.default_style(location)
+    match json.get_str(body, "style")
+        Some(n) =>
+            match style_named(n)
+                Some(s) =>
+                    style = s
+                None    => ()
+        None    => ()
+    var explode = oapidoc.default_explode(style)
+    match bool_member(body, "explode", at, explode)
+        Ok(b)  =>
+            explode = b
+        Err(e) =>
+            return Err(e)
+    var schema: oapidoc.OapiSchemaRef = OapiSchemaAbsent
+    match schema_at(root, body, "schema", at)
+        Ok(s)  =>
+            schema = s
+        Err(e) =>
+            return Err(e)
+    let p = OapiParam { name: name,
+                           location: location,
+                           description: text_member(body, "description"),
+                           required: required,
+                           deprecated: deprecated,
+                           style: style,
+                           explode: explode,
+                           schema: schema }
+    Ok(p)
+
+// A list of parameters.
+fn read_params(root: JsonValueH, v: JsonValueH,
+               at: Str) -> Result<[oapidoc.OapiParam], oapidoc.OapiError>
+    var out: [oapidoc.OapiParam] = []
+    match arr_member(v, "parameters", at)
+        Err(e) =>
+            return Err(e)
+        Ok(ps) =>
+            var i = 0
+            for m in elements(ps)
+                match read_param(root, m, "${member_at(at, "parameters")}/${string_of_int(i)}")
+                    Ok(p)  =>
+                        out = list.push(out, p)
+                    Err(e) =>
+                        return Err(e)
+                i = i + 1
+    Ok(out)
+
+// One security requirement: scheme names are members, of scope lists.
+fn read_security_req(root: JsonValueH, v: JsonValueH,
+                     at: Str) -> Result<oapidoc.OapiSecurityReq, oapidoc.OapiError>
+    if json.type_of(v) != "object"
+        return Err(OapiWrongKind(at, "object", json.type_of(v)))
+    var schemes: [(Str, [Str])] = []
+    for pair in members(v)
+        var one: [Str] = []
+        for s in elements(pair.1)
+            match json.to_str(s)
+                Some(t) =>
+                    one = list.push(one, t)
+                None    =>
+                    return Err(OapiWrongKind(member_at(at, pair.0), "string",
+                                                    json.type_of(s)))
+        schemes = list.push(schemes, (pair.0, one))
+    let req = OapiSecurityReq { schemes: schemes }
+    Ok(req)
+
+// A list of security requirements.
+fn read_security(root: JsonValueH, v: JsonValueH, key: Str,
+                 at: Str) -> Result<[oapidoc.OapiSecurityReq], oapidoc.OapiError>
+    var out: [oapidoc.OapiSecurityReq] = []
+    match arr_member(v, key, at)
+        Err(e) =>
+            return Err(e)
+        Ok(rs) =>
+            var i = 0
+            for m in elements(rs)
+                match read_security_req(root, m, "${member_at(at, key)}/${string_of_int(i)}")
+                    Ok(r)  =>
+                        out = list.push(out, r)
+                    Err(e) =>
+                        return Err(e)
+                i = i + 1
+    Ok(out)
+
+// One security scheme. A reference is followed, as it is in a media
+// type: 3.1 allows one in this position too.
+fn read_security_scheme(root: JsonValueH, v: JsonValueH, name: Str,
+                        at: Str) -> Result<oapidoc.OapiSecurityScheme, oapidoc.OapiError>
+    var body = v
+    match resolved(root, v, at)
+        Ok(d)  =>
+            body = d
+        Err(e) =>
+            return Err(e)
+    var scheme_type = ""
+    match req_str(body, "type", at)
+        Ok(s)  =>
+            scheme_type = s
+        Err(e) =>
+            return Err(e)
+    let description = text_member(body, "description")
+    match scheme_type
+        "apiKey"        =>
+            var key_name = ""
+            match req_str(body, "name", at)
+                Ok(s)  =>
+                    key_name = s
+                Err(e) =>
+                    return Err(e)
+            var location = OapiInQuery
+            match req_str(body, "in", at)
+                Ok(s)  =>
+                    match param_in_named(s)
+                        Some(l) =>
+                            location = l
+                        None    =>
+                            return Err(OapiWrongKind(member_at(at, "in"),
+                                                            "query, header or cookie", s))
+                Err(e) =>
+                    return Err(e)
+            Ok(OapiSecApiKey(key_name, location, description))
+        "http"          =>
+            var scheme = ""
+            match req_str(body, "scheme", at)
+                Ok(s)  =>
+                    scheme = s
+                Err(e) =>
+                    return Err(e)
+            Ok(OapiSecHttp(scheme, text_member(body, "bearerFormat"), description))
+        "oauth2"        =>
+            Ok(OapiSecOAuth2(json.get(body, "flows") ?? json.object([]), description))
+        "openIdConnect" =>
+            var discovery_url = ""
+            match req_str(body, "openIdConnectUrl", at)
+                Ok(s)  =>
+                    discovery_url = s
+                Err(e) =>
+                    return Err(e)
+            Ok(OapiSecOpenIdConnect(discovery_url, description))
+        "mutualTLS"     =>
+            Ok(OapiSecMutualTls(description))
+        _               =>
+            Err(OapiWrongKind(member_at(at, "type"), "a security scheme type", scheme_type))
+
+// One operation. `responses` is the one member the specification makes
+// mandatory and this reader insists on.
+fn read_operation(root: JsonValueH, v: JsonValueH, method: oapidoc.OapiMethod,
+                  at: Str) -> Result<oapidoc.OapiOperation, oapidoc.OapiError>
+    var responses: [oapidoc.OapiResponse] = []
+    match read_responses(root, v, at)
+        Ok(rs) =>
+            responses = rs[:]
+        Err(e) =>
+            return Err(e)
+    var parameters: [oapidoc.OapiParam] = []
+    match read_params(root, v, at)
+        Ok(ps) =>
+            parameters = ps[:]
+        Err(e) =>
+            return Err(e)
+    var tags: [Str] = []
+    match str_list_member(v, "tags", at)
+        Ok(xs) =>
+            tags = xs[:]
+        Err(e) =>
+            return Err(e)
+    var deprecated = false
+    match bool_member(v, "deprecated", at, false)
+        Ok(b)  =>
+            deprecated = b
+        Err(e) =>
+            return Err(e)
+    var body: ?oapidoc.OapiRequestBody = None
+    match json.get(v, "requestBody")
+        None     =>
+            body = None
+        Some(rb) =>
+            match read_request_body(root, rb, member_at(at, "requestBody"))
+                Ok(b)  =>
+                    body = Some(b)
+                Err(e) =>
+                    return Err(e)
+    var security: [oapidoc.OapiSecurityReq] = []
+    let has_own = json.get(v, "security") != None
+    match read_security(root, v, "security", at)
+        Ok(rs) =>
+            security = rs[:]
+        Err(e) =>
+            return Err(e)
+    var operation_id = ""
+    match str_member(v, "operationId", at)
+        Ok(s)  =>
+            operation_id = s
+        Err(e) =>
+            return Err(e)
+    let oapiOperation = OapiOperation { method: method,
+                               operation_id: operation_id,
+                               summary: text_member(v, "summary"),
+                               description: text_member(v, "description"),
+                               tags: tags,
+                               parameters: parameters,
+                               request_body: body,
+                               responses: responses,
+                               security: security,
+                               has_own_security: has_own,
+                               deprecated: deprecated }
+    Ok(oapiOperation)
+
+// One path item: its operations are the members named after a method.
+fn read_path_item(root: JsonValueH, v: JsonValueH, path_template: Str,
+                  at: Str) -> Result<oapidoc.OapiPathItem, oapidoc.OapiError>
+    var body = v
+    match resolved(root, v, at)
+        Ok(d)  =>
+            body = d
+        Err(e) =>
+            return Err(e)
+    var parameters: [oapidoc.OapiParam] = []
+    match read_params(root, body, at)
+        Ok(ps) =>
+            parameters = ps[:]
+        Err(e) =>
+            return Err(e)
+    var operations: [oapidoc.OapiOperation] = []
+    for pair in members(body)
+        match oapidoc.method_named(pair.0)
+            None         => ()
+            Some(method) =>
+                match read_operation(root, pair.1, method, member_at(at, pair.0))
+                    Ok(op) =>
+                        operations = list.push(operations, op)
+                    Err(e) =>
+                        return Err(e)
+    let item = OapiPathItem { path_template: path_template,
+                              summary: text_member(body, "summary"),
+                              description: text_member(body, "description"),
+                              parameters: parameters,
+                              operations: operations }
+    Ok(item)
+
+// A paths or webhooks object: templates are members.
+fn read_path_items(root: JsonValueH, v: JsonValueH, key: Str,
+                   at: Str) -> Result<[oapidoc.OapiPathItem], oapidoc.OapiError>
+    var out: [oapidoc.OapiPathItem] = []
+    match obj_member(v, key, at)
+        Err(e)    =>
+            return Err(e)
+        Ok(items) =>
+            for pair in members(items)
+                match read_path_item(root, pair.1, pair.0,
+                                     member_at(member_at(at, key), pair.0))
+                    Ok(item) =>
+                        out = list.push(out, item)
+                    Err(e)   =>
+                        return Err(e)
+    Ok(out)
+
+// One tag. Prose only, like the contact.
+fn read_tag(v: JsonValueH) -> oapidoc.OapiTag
+    OapiTag { name: text_member(v, "name"),
+              description: text_member(v, "description") }
+
+// The components object.
+fn read_components(root: JsonValueH, v: JsonValueH,
+                   at: Str) -> Result<oapidoc.OapiComponents, oapidoc.OapiError>
+    var schemas: [oapidoc.OapiNamedSchema] = []
+    match obj_member(v, "schemas", at)
+        Err(e) =>
+            return Err(e)
+        Ok(ss) =>
+            for pair in members(ss)
+                let named = OapiNamedSchema { name: pair.0, schema: pair.1 }
+                schemas = list.push(schemas, named)
+    var responses: [(Str, oapidoc.OapiResponse)] = []
+    match obj_member(v, "responses", at)
+        Err(e) =>
+            return Err(e)
+        Ok(rs) =>
+            for pair in members(rs)
+                match read_response(root, pair.1, pair.0,
+                                    member_at(member_at(at, "responses"), pair.0))
+                    Ok(x)  =>
+                        responses = list.push(responses, (pair.0, x))
+                    Err(e) =>
+                        return Err(e)
+    var parameters: [(Str, oapidoc.OapiParam)] = []
+    match obj_member(v, "parameters", at)
+        Err(e) =>
+            return Err(e)
+        Ok(ps) =>
+            for pair in members(ps)
+                match read_param(root, pair.1, member_at(member_at(at, "parameters"), pair.0))
+                    Ok(x)  =>
+                        parameters = list.push(parameters, (pair.0, x))
+                    Err(e) =>
+                        return Err(e)
+    var bodies: [(Str, oapidoc.OapiRequestBody)] = []
+    match obj_member(v, "requestBodies", at)
+        Err(e) =>
+            return Err(e)
+        Ok(bs) =>
+            for pair in members(bs)
+                match read_request_body(root, pair.1,
+                                        member_at(member_at(at, "requestBodies"), pair.0))
+                    Ok(x)  =>
+                        bodies = list.push(bodies, (pair.0, x))
+                    Err(e) =>
+                        return Err(e)
+    var headers: [(Str, oapidoc.OapiHeaderSpec)] = []
+    match obj_member(v, "headers", at)
+        Err(e) =>
+            return Err(e)
+        Ok(hs) =>
+            for pair in members(hs)
+                match read_header(root, pair.1, pair.0, member_at(member_at(at, "headers"), pair.0))
+                    Ok(x)  =>
+                        headers = list.push(headers, (pair.0, x))
+                    Err(e) =>
+                        return Err(e)
+    var schemes: [(Str, oapidoc.OapiSecurityScheme)] = []
+    match obj_member(v, "securitySchemes", at)
+        Err(e) =>
+            return Err(e)
+        Ok(ss) =>
+            for pair in members(ss)
+                match read_security_scheme(root, pair.1, pair.0,
+                                           member_at(member_at(at, "securitySchemes"), pair.0))
+                    Ok(x)  =>
+                        schemes = list.push(schemes, (pair.0, x))
+                    Err(e) =>
+                        return Err(e)
+    let comps = OapiComponents { schemas: schemas,
+                                responses: responses,
+                                parameters: parameters,
+                                request_bodies: bodies,
+                                headers: headers,
+                                security_schemes: schemes }
+    Ok(comps)
+
+// Every `x-` member of the root, in the order they arrived.
+fn read_extensions(v: JsonValueH) -> [(Str, JsonValueH)]
+    var out: [(Str, JsonValueH)] = []
+    for pair in members(v)
+        if str.starts_with(pair.0, "x-")
+            out = list.push(out, pair)
+    out
+
+// A document, with every complaint found on the way.
+//
+// Collecting rather than stopping is `from_json_lenient`'s contract: a
+// fault in `info` does not stop `paths` from being read, so an author
+// with six faults reads six lines. The strict `from_json` is this
+// function with the first complaint answered instead of the list.
+fn read_document(value: JsonValueH) -> (oapidoc.OapiDoc, [oapidoc.OapiError])
+    var errs: [oapidoc.OapiError] = []
+    var info = oapidoc.document("", "").info
+    match obj_member(value, "info", "")
+        Err(e) =>
+            errs = list.push(errs, e)
+        Ok(v)  =>
+            match read_info(value, v, "/info")
+                Ok(x)  =>
+                    info = x
+                Err(e) =>
+                    errs = list.push(errs, e)
+    var servers: [oapidoc.OapiServer] = []
+    match arr_member(value, "servers", "")
+        Err(e) =>
+            errs = list.push(errs, e)
+        Ok(ss) =>
+            var i = 0
+            for m in elements(ss)
+                match read_server(value, m, "/servers/${string_of_int(i)}")
+                    Ok(s)  =>
+                        servers = list.push(servers, s)
+                    Err(e) =>
+                        errs = list.push(errs, e)
+                i = i + 1
+    var paths: [oapidoc.OapiPathItem] = []
+    match json.get(value, "paths")
+        None    => ()
+        Some(p) =>
+            match read_path_items(value, value, "paths", "")
+                Ok(xs) =>
+                    paths = xs[:]
+                Err(e) =>
+                    errs = list.push(errs, e)
+    var webhooks: [oapidoc.OapiPathItem] = []
+    match read_path_items(value, value, "webhooks", "")
+        Ok(xs) =>
+            webhooks = xs[:]
+        Err(e) =>
+            errs = list.push(errs, e)
+    var components = oapidoc.document("", "").components
+    match obj_member(value, "components", "")
+        Err(e) =>
+            errs = list.push(errs, e)
+        Ok(c)  =>
+            match read_components(value, c, "/components")
+                Ok(x)  =>
+                    components = x
+                Err(e) =>
+                    errs = list.push(errs, e)
+    var security: [oapidoc.OapiSecurityReq] = []
+    match read_security(value, value, "security", "")
+        Ok(xs) =>
+            security = xs[:]
+        Err(e) =>
+            errs = list.push(errs, e)
+    var tags: [oapidoc.OapiTag] = []
+    match arr_member(value, "tags", "")
+        Err(e) =>
+            errs = list.push(errs, e)
+        Ok(ts) =>
+            tags = list.concat(tags, list.map(elements(ts), m => read_tag(m)))
+    let doc = OapiDoc { openapi: declared_version(value),
+                                info: info,
+                                servers: servers,
+                                paths: paths,
+                                webhooks: webhooks,
+                                components: components,
+                                security: security,
+                                tags: tags,
+                                extensions: read_extensions(value) }
+    (doc, errs)
 
 // Render a document to a JSON value.
 //
 // ```novo
 // use oapidoc
 // use oapijson
+// use std.json
 //
 // fn main() [io]
 //     let doc = oapidoc.document("Pet Store", "1.0.0")
 //     println(json.stringify(oapijson.to_json(doc)))
 // ```
 pub fn to_json(doc: oapidoc.OapiDoc) -> JsonValueH []
-    todo("openapi-nv.oapijson.to_json")
+    oapidoc.doc_value(doc)
 
 // Render a document to compact JSON text.
 pub fn to_json_text(doc: oapidoc.OapiDoc) -> Str []
-    todo("openapi-nv.oapijson.to_json_text")
+    json.stringify(oapidoc.doc_value(doc))
 
 // Render a document to indented JSON text.
 //
@@ -59,7 +991,7 @@ pub fn to_json_text(doc: oapidoc.OapiDoc) -> Str []
 // different callers: one is writing a file a person will read and edit,
 // the other is writing a response body.
 pub fn to_json_pretty(doc: oapidoc.OapiDoc) -> Str []
-    todo("openapi-nv.oapijson.to_json_pretty")
+    json.pretty(oapidoc.doc_value(doc))
 
 // Read a document out of a JSON value.
 //
@@ -68,11 +1000,22 @@ pub fn to_json_pretty(doc: oapidoc.OapiDoc) -> Str []
 // document somebody generated wrongly and silently reading it as empty
 // would hide that.
 pub fn from_json(value: JsonValueH) -> Result<oapidoc.OapiDoc, oapidoc.OapiError> []
-    todo("openapi-nv.oapijson.from_json")
+    if json.type_of(value) != "object"
+        return Err(OapiWrongKind("", "object", json.type_of(value)))
+    let version = declared_version(value)
+    if not list.contains(supported_versions(), version)
+        return Err(OapiUnsupportedVersion(version))
+    match read_document(value)
+        (doc, errs) =>
+            match list.first(errs)
+                Some(e) => Err(e)
+                None    => Ok(doc)
 
 // Read a document out of JSON text.
 pub fn from_json_text(text: Str) -> Result<oapidoc.OapiDoc, oapidoc.OapiError> []
-    todo("openapi-nv.oapijson.from_json_text")
+    match json.parse(text)
+        None    => Err(OapiWrongKind("", "JSON", "not JSON"))
+        Some(v) => from_json(v)
 
 // Read a document, collecting everything wrong rather than stopping.
 //
@@ -81,7 +1024,30 @@ pub fn from_json_text(text: Str) -> Result<oapidoc.OapiDoc, oapidoc.OapiError> [
 // things in one pass. `None` for a value that was not an object at all,
 // which is the one failure there is nothing to collect from.
 pub fn from_json_lenient(value: JsonValueH) -> ?(oapidoc.OapiDoc, [oapidoc.OapiError]) []
-    todo("openapi-nv.oapijson.from_json_lenient")
+    if json.type_of(value) != "object"
+        return None
+    let version = declared_version(value)
+    var doc = oapidoc.document("", "")
+    var errs: [oapidoc.OapiError] = []
+    if not list.contains(supported_versions(), version)
+        if str.len(version) == 0
+            errs = list.push(errs, OapiMissingField("", "openapi"))
+        else
+            errs = list.push(errs, OapiUnsupportedVersion(version))
+    match read_document(value)
+        (d, read_errs) =>
+            doc = OapiDoc { openapi: d.openapi,
+                                    info: d.info,
+                                    servers: d.servers,
+                                    paths: d.paths,
+                                    webhooks: d.webhooks,
+                                    components: d.components,
+                                    security: d.security,
+                                    tags: d.tags,
+                                    extensions: d.extensions }
+            errs = list.concat(errs, read_errs)
+    errs = list.concat(errs, oapidoc.check(doc))
+    Some((doc, errs))
 
 // Whether a JSON value looks like an OpenAPI document at all.
 //
@@ -90,21 +1056,21 @@ pub fn from_json_lenient(value: JsonValueH) -> ?(oapidoc.OapiDoc, [oapidoc.OapiE
 // OpenAPI document" and "this OpenAPI document is wrong" are different
 // answers.
 pub fn looks_like_document(value: JsonValueH) -> Bool []
-    todo("openapi-nv.oapijson.looks_like_document")
+    str.len(declared_version(value)) > 0
 
 // The `openapi` version string a value declares, or `""`.
 //
 // Published so a caller can tell a 3.0 document from a 3.1 one before
 // `from_json` refuses it, and say something better than "unsupported".
 pub fn declared_version(value: JsonValueH) -> Str []
-    todo("openapi-nv.oapijson.declared_version")
+    json.get_str(value, "openapi") ?? ""
 
 // The versions this package reads.
 //
 // `["3.1.0", "3.1.1"]`. A function rather than prose so that a caller
 // checking compatibility reads the same list the parser enforces.
 pub fn supported_versions() -> [Str] []
-    todo("openapi-nv.oapijson.supported_versions")
+    ["3.1.0", "3.1.1"]
 
 // One schema reference rendered as the JSON it is in a document.
 //
@@ -113,8 +1079,19 @@ pub fn supported_versions() -> [Str] []
 // `OapiSchemaAbsent` — which is the specification's own spelling for
 // "constrains nothing".
 pub fn schema_ref_json(r: oapidoc.OapiSchemaRef) -> JsonValueH []
-    todo("openapi-nv.oapijson.schema_ref_json")
+    oapidoc.schema_ref_value(r)
 
 // A schema reference read out of the JSON at a schema position.
 pub fn schema_ref_of(value: JsonValueH) -> oapidoc.OapiSchemaRef []
-    todo("openapi-nv.oapijson.schema_ref_of")
+    match json.get_str(value, "\$ref")
+        Some(uri) =>
+            if str.starts_with(uri, "#")
+                OapiRefLocal(uri)
+            else
+                OapiRefExternal(uri)
+        None      =>
+            let members = json.len(value) ?? 0
+            if json.type_of(value) == "object" and members == 0
+                OapiSchemaAbsent
+            else
+                OapiSchemaInline(value)

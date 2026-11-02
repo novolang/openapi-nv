@@ -1,15 +1,14 @@
 [package]
 name        = "openapi-nv"
-version     = "0.0.3"
-description = "OpenAPI 3.1 as a typed document value that renders to and parses from the standard library's JSON, a paths object DERIVED from a router-nv route table rather than typed twice, request and response validation against schema-nv's compiled schemas as pure arithmetic that cannot fail, and a document diff that says which changes are breaking.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "OpenAPI 3.1 as a typed document value that renders to and parses from the standard library's JSON, a paths object DERIVED from a router-nv route table rather than typed twice, request and response validation against schema-nv's compiled schemas as pure arithmetic that cannot fail, and a document diff that says which changes are breaking."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+# `experimental`: the interface is implemented and every body is real,
+# and the shapes may still move while the lane's other packages settle
+# around them.  `novo pkg build` and `novo test` are what a consumer
+# checks it with.
+stability   = "experimental"
 
 # `core`.  A document is a value, rendering it is a walk to a JSON
 # value, and validating a request against it is arithmetic over values
@@ -33,7 +32,7 @@ category    = "web"
 tags        = ["openapi", "swagger", "api", "schema", "validation", "json-schema", "documentation", "sans-io"]
 repository  = "https://github.com/novolang/openapi-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
@@ -57,12 +56,14 @@ schema-nv = "^0.1.0"
 
 # router-nv, FOR THE PATHS OBJECT.
 #
-# A PATH DEPENDENCY ON A SIBLING IN THIS LANE, and the coordinator
-# converts it to `^0.0.1` at publish — a path dependency is refused by
-# `novo pkg publish`, which is the rule that keeps a published tarball
-# from sending every consumer to a directory on somebody else's
-# machine.  Publish router-nv first: a package cannot be published
-# ahead of what it depends on.
+# A REGISTRY DEPENDENCY LIKE schema-nv ABOVE, and the build log is what
+# says so: `assembling 5 module(s) from router-nv 0.1.0`, not a local
+# module loaded from a directory.  Both dependencies resolve from the
+# registry, which is what a published tarball needs — a path dependency
+# is refused by `novo pkg publish`, which is the rule that keeps a
+# published tarball from sending every consumer to a directory on
+# somebody else's machine.  Publish router-nv first: a package cannot
+# be published ahead of what it depends on.
 #
 # Why the dependency exists at all: a route table and a paths object
 # are the same facts written twice, and the copy that is not executed
