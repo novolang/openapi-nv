@@ -228,6 +228,8 @@ Two more, in the parts a document is derived from and checked with:
   assertion is the shape that is stable across runs, and the assertion
   and its expectation are unchanged.
 
+This release requires novo 0.23.0 or later.
+
 ## 0.0.3 — 2026-09-28
 
 The dependency ranges move to the dependencies' current releases.  A
