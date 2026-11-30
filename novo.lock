@@ -4,12 +4,12 @@
 source = "registry"
 url = "https://registry.novo-lang.org"
 req = "^0.1.0"
-version = "0.1.0"
-hash = "40ee0c054e2ed956f5c0d16eec841e4c478640002f51249fb38145eea3208e7e"
+version = "0.1.2"
+hash = "4284663b0bb66e1289375e2343e19daa69c013248295f8092dddfd5397be08f9"
 
 [schema-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
 req = "^0.1.0"
-version = "0.1.1"
-hash = "004aca32b0b7836108dde2e439500a43adc98764111a999c72cb2e92060b0a99"
+version = "0.1.2"
+hash = "6a21de4fab41fddb2df0371a7cdce411610aac4f731e0a28c26d48263945b5d7"
