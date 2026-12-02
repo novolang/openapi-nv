@@ -1,6 +1,6 @@
 [package]
 name        = "openapi-nv"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "OpenAPI 3.1 as a typed document value that renders to and parses from the standard library's JSON, a paths object DERIVED from a router-nv route table rather than typed twice, request and response validation against schema-nv's compiled schemas as pure arithmetic that cannot fail, and a document diff that says which changes are breaking."
 license     = "Apache-2.0"
 
@@ -32,7 +32,7 @@ category    = "web"
 tags        = ["openapi", "swagger", "api", "schema", "validation", "json-schema", "documentation", "sans-io"]
 repository  = "https://github.com/novolang/openapi-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.23.0"
+novo        = ">= 0.26.10"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

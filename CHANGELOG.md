@@ -5,6 +5,10 @@ All notable changes to openapi-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-12-02
+
+The percent-encoding of a pointer in `oapivalid` writes its two digits with `ascii.hex_digit`; the private `hex_of` is gone. The digits are the same upper-case ones. No signature changed. This release requires novo 0.26.10 or later.
+
 ## 0.1.0 — 2026-10-12
 
 The first implementation of the interface published as 0.0.1: every

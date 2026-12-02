@@ -262,7 +262,7 @@ fn uri_fragment(pointer: Str) -> Str
         if uri_byte_ok(b)
             out = out + str.from_byte(b)
         else
-            out = "${out}%${hex_of(b / 16)}${hex_of(b % 16)}"
+            out = "${out}%${str.from_byte(ascii.hex_digit(b / 16, true))}${str.from_byte(ascii.hex_digit(b % 16, true))}"
     out
 
 // Whether a byte may stand as itself in a URI reference.
@@ -289,10 +289,6 @@ fn uri_byte_ok(b: Int) -> Bool
     if b == '*' or b == '+' or b == ',' or b == ';' or b == '='
         return true
     false
-
-// One hexadecimal digit, upper case.
-fn hex_of(n: Int) -> Str
-    str.slice("0123456789ABCDEF", n, n + 1)
 
 // A schema that checks whatever is at a position of a registered
 // document.
